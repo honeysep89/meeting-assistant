@@ -1,0 +1,103 @@
+"""Settings and folder locations.
+
+Everything lives under %LOCALAPPDATA%\\MeetingAssistant on Windows
+(or ~/.meeting_assistant elsewhere) unless MEETING_ASSISTANT_HOME is set.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+
+def app_home() -> Path:
+    env = os.environ.get("MEETING_ASSISTANT_HOME")
+    if env:
+        base = Path(env)
+    elif os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MeetingAssistant"
+    else:
+        base = Path.home() / ".meeting_assistant"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def models_dir() -> Path:
+    d = app_home() / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# Language codes used across the app (ISO 639-1) and their NLLB codes.
+LANGUAGES = {
+    # Speech is read as Najdi/Saudi Arabic (ars_Arab), which handles Gulf dialect better;
+    # translations into Arabic are written in Modern Standard Arabic (arb_Arab).
+    "ar": {"name": "Arabic", "nllb": "arb_Arab", "nllb_src": "ars_Arab", "rtl": True},
+    "en": {"name": "English", "nllb": "eng_Latn", "rtl": False},
+    "ur": {"name": "Urdu", "nllb": "urd_Arab", "rtl": True},
+}
+
+
+@dataclass
+class Settings:
+    # Speech recognition
+    whisper_model: str = "large-v3"   # best Arabic accuracy; "large-v3-turbo" is faster
+    device: str = "auto"                    # auto | cuda | cpu
+    spoken_languages: list[str] = field(default_factory=lambda: ["ar", "en"])
+    beam_size: int = 5
+    # Translation
+    translate_to: list[str] = field(default_factory=lambda: ["en", "ur"])
+    translation_model: str = "nllb-200-distilled-1.3B-ct2-int8"
+    # Audio
+    audio_source: str = "both"              # mic | system | both
+    mic_device: str = ""                    # empty = Windows default
+    speaker_device: str = ""                # empty = Windows default output (loopback)
+    vad_threshold: float = 0.5
+    min_silence_s: float = 0.6
+    max_segment_s: float = 15.0
+    # Speakers
+    expected_speakers: int = 0              # 0 = detect automatically
+    speaker_threshold: float = 0.35         # live: voice similarity to join an existing speaker
+    regroup_threshold: float = 0.30         # after the meeting: similarity to keep lines together
+    voice_match_threshold: float = 0.62     # similarity to auto-name a known voice
+    # Minutes
+    ollama_url: str = "http://127.0.0.1:11434"
+    llm_model: str = "qwen3:8b"
+    minutes_language: str = "en"            # en | ar | ur
+    # Subtitles
+    subtitle_language: str = "en"
+    subtitle_font_size: int = 26
+    subtitle_opacity: float = 0.80
+    # Updates
+    update_repo: str = "honeysep89/meeting-assistant"  # GitHub repository that publishes releases
+    check_updates: bool = True
+    last_update_check: str = ""
+    skipped_version: str = ""
+    settings_version: int = 2
+
+    @classmethod
+    def path(cls) -> Path:
+        return app_home() / "settings.json"
+
+    @classmethod
+    def load(cls) -> "Settings":
+        p = cls.path()
+        s = cls()
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                for k, v in data.items():
+                    if hasattr(s, k):
+                        setattr(s, k, v)
+                if data.get("settings_version", 1) < 2:
+                    # 0.1 split one person into many speakers; use the tuned default
+                    if data.get("speaker_threshold", 0.55) >= 0.5:
+                        s.speaker_threshold = cls.speaker_threshold
+                    s.settings_version = 2
+            except (OSError, ValueError):
+                pass
+        return s
+
+    def save(self) -> None:
+        self.path().write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")

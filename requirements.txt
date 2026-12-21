@@ -1,0 +1,19 @@
+faster-whisper>=1.2
+ctranslate2>=4.5
+sherpa-onnx>=1.12
+tokenizers>=0.20
+huggingface_hub>=0.25
+numpy>=1.26
+scipy>=1.11
+soundcard>=0.4.3
+PySide6>=6.7
+python-docx>=1.1
+reportlab>=4.2
+openpyxl>=3.1
+arabic-reshaper>=3.0
+python-bidi>=0.6
+cryptography>=43
+requests>=2.31
+# NVIDIA GPU runtime for faster-whisper / CTranslate2 (CUDA 12, cuDNN 9)
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12>=9,<10; sys_platform == "win32"

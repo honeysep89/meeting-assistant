@@ -1,0 +1,900 @@
+"""Main window."""
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QIcon
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QTabWidget,
+    QTextBrowser, QVBoxLayout, QWidget,
+)
+
+from . import APP_NAME, __version__
+from .audio import list_devices, play_clip
+from .config import LANGUAGES, Settings, app_home
+from .export import export_docx, export_pdf, export_xlsx, safe_filename
+from .minutes import MinutesWriter, OllamaError
+from .pipeline import MeetingSession, Models
+from .storage import Segment, Store
+from .ui.widgets import SubtitleOverlay, minutes_html, segment_html, speaker_color, transcript_html
+from .vocab import save_user_vocabulary, user_vocabulary
+from . import updater
+
+log = logging.getLogger(__name__)
+
+SOURCES = [
+    ("Physical meeting (microphone)", "mic"),
+    ("Teams / Zoom (computer audio + my microphone)", "both"),
+    ("Teams / Zoom (computer audio only)", "system"),
+]
+
+
+class Bridge(QObject):
+    """Carries events from worker threads to the UI thread."""
+    segment = Signal(object, str)
+    speakers = Signal(object)
+    status = Signal(str)
+    started = Signal(int)
+    start_failed = Signal(str)
+    stopped = Signal(int)
+    minutes_done = Signal(int, object)
+    minutes_failed = Signal(int, str)
+    update_found = Signal(object, bool)      # ReleaseInfo | None, user asked
+    update_failed = Signal(str, bool)
+    update_progress = Signal(int, int)
+    update_ready = Signal(object, str)       # staged folder, version
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.settings = Settings.load()
+        self.store = Store()
+        self.models = Models()
+        self.session: MeetingSession | None = None
+        self.bridge = Bridge()
+        self.overlay: SubtitleOverlay | None = None
+        self.current_meeting_id: int | None = None
+        self.t_start = 0.0
+        self.segment_count = 0
+        self.speaker_lines: dict[int, int] = {}
+
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.resize(1280, 820)
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(self._build_live(), "Live meeting")
+        self.tabs.addTab(self._build_history(), "History")
+        self.tabs.addTab(self._build_settings(), "Settings")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.statusBar().showMessage("Ready")
+
+        b = self.bridge
+        b.segment.connect(self.on_segment)
+        b.speakers.connect(self.on_speakers)
+        b.status.connect(self.statusBar().showMessage)
+        b.started.connect(self.on_started)
+        b.start_failed.connect(self.on_start_failed)
+        b.stopped.connect(self.on_stopped)
+        b.minutes_done.connect(self.on_minutes_done)
+        b.minutes_failed.connect(self.on_minutes_failed)
+        b.update_found.connect(self.on_update_found)
+        b.update_failed.connect(self.on_update_failed)
+        b.update_progress.connect(self.on_update_progress)
+        b.update_ready.connect(self.on_update_ready)
+        self._update_dialog = None
+        self._update_cancel = False
+
+        self.timer = QTimer(self, interval=200, timeout=self.tick)
+        self.timer.start()
+        QTimer.singleShot(800, self._after_start)
+
+    def _tab_changed(self, i: int) -> None:
+        if i == 1:
+            self.refresh_history()
+        elif i == 2:
+            self.refresh_devices()
+
+    def _after_start(self) -> None:
+        res = updater.pop_update_result()
+        if res:
+            if res.get("ok"):
+                notes = updater.changelog_section(res.get("to", ""))
+                box = QMessageBox(self)
+                box.setWindowTitle(APP_NAME)
+                box.setText(f"Updated to version {res.get('to')}. Your meetings and settings were kept.")
+                if notes:
+                    box.setInformativeText("What's new:")
+                    box.setDetailedText(notes)
+                box.exec()
+            else:
+                QMessageBox.warning(self, APP_NAME, "The update could not be installed and the previous version "
+                                    f"was restored.\n\n{res.get('error', '')}")
+        self.check_for_updates(user_asked=False)
+
+    # ================================================================== Live tab
+    def _build_live(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        top = QHBoxLayout()
+        self.title_edit = QLineEdit(placeholderText="Meeting title (optional)")
+        self.source_box = QComboBox()
+        for label, key in SOURCES:
+            self.source_box.addItem(label, key)
+        idx = [k for _, k in SOURCES].index(self.settings.audio_source) if self.settings.audio_source in \
+            [k for _, k in SOURCES] else 0
+        self.source_box.setCurrentIndex(idx)
+        self.start_btn = QPushButton("● Start meeting")
+        self.start_btn.setStyleSheet("QPushButton{background:#C62828;color:white;font-weight:bold;padding:8px 16px;}")
+        self.start_btn.clicked.connect(self.toggle_meeting)
+        self.sub_btn = QPushButton("Subtitles")
+        self.sub_btn.setCheckable(True)
+        self.sub_btn.toggled.connect(self.toggle_subtitles)
+        self.level = QProgressBar(maximum=100, textVisible=False)
+        self.level.setFixedWidth(120)
+        self.elapsed = QLabel("00:00:00")
+        self.elapsed.setFont(QFont("Consolas", 12))
+        self.people = QSpinBox(minimum=0, maximum=30, value=self.settings.expected_speakers)
+        self.people.setSpecialValueText("Auto")
+        self.people.setToolTip("How many people are in the meeting. The app will not create more speakers "
+                               "than this. Leave on Auto if you are not sure.")
+        self.people.valueChanged.connect(self._people_changed)
+        for wd in (self.title_edit, self.source_box, QLabel("People"), self.people, self.start_btn, self.sub_btn,
+                   QLabel("Level"), self.level, self.elapsed):
+            top.addWidget(wd)
+        top.setStretch(0, 2)
+        top.setStretch(1, 2)
+        v.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal)
+        self.live_view = QTextBrowser()
+        self.live_view.setOpenLinks(False)
+        split.addWidget(self.live_view)
+
+        side = QWidget()
+        sv = QVBoxLayout(side)
+        self.speaker_title = QLabel("<b>Speakers: 0</b>")
+        sv.addWidget(self.speaker_title)
+        self.live_speakers = QListWidget()
+        self.live_speakers.itemDoubleClicked.connect(lambda it: self.rename_live_speaker())
+        sv.addWidget(self.live_speakers)
+        row = QHBoxLayout()
+        for text, fn in (("▶ Play", self.play_live_speaker), ("Rename", self.rename_live_speaker),
+                         ("Merge…", self.merge_live_speaker), ("Remember voice", self.remember_live_voice)):
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            row.addWidget(btn)
+        sv.addLayout(row)
+        sv.addWidget(QLabel("<b>My notes</b> (included in the minutes)"))
+        self.notes_edit = QPlainTextEdit()
+        sv.addWidget(self.notes_edit)
+        split.addWidget(side)
+        split.setSizes([880, 380])
+        v.addWidget(split, 1)
+        return w
+
+    def _people_changed(self, n: int) -> None:
+        self.settings.expected_speakers = n  # a running meeting picks this up immediately
+        self.settings.save()
+
+    def toggle_meeting(self) -> None:
+        if self.session:
+            self.stop_meeting()
+        else:
+            self.start_meeting()
+
+    def start_meeting(self) -> None:
+        self.settings.audio_source = self.source_box.currentData()
+        self.settings.save()
+        title = self.title_edit.text().strip() or time.strftime("Meeting %Y-%m-%d %H:%M")
+        self.live_view.clear()
+        self.live_speakers.clear()
+        self.notes_edit.clear()
+        self.speaker_lines.clear()
+        self.segment_count = 0
+        self.start_btn.setEnabled(False)
+        self.start_btn.setText("Loading models…")
+        b = self.bridge
+        self.session = MeetingSession(self.settings, self.models, self.store, title,
+                                      on_segment=b.segment.emit, on_speakers=b.speakers.emit,
+                                      on_status=b.status.emit)
+
+        def run():
+            try:
+                b.started.emit(self.session.start())
+            except Exception as e:
+                log.exception("start failed")
+                b.start_failed.emit(str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_started(self, meeting_id: int) -> None:
+        self.current_meeting_id = meeting_id
+        self.t_start = time.monotonic()
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("■ Stop meeting")
+        self.source_box.setEnabled(False)
+
+    def on_start_failed(self, msg: str) -> None:
+        self.session = None
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("● Start meeting")
+        QMessageBox.critical(self, APP_NAME, f"Could not start the meeting:\n\n{msg}\n\n"
+                             "If models are missing, run setup.bat once with internet.")
+
+    def stop_meeting(self) -> None:
+        self.start_btn.setEnabled(False)
+        self.start_btn.setText("Finishing…")
+        sess = self.session
+        notes = self.notes_edit.toPlainText()
+
+        def run():
+            self.store.set_notes(sess.meeting_id, notes)
+            sess.stop()
+            self.bridge.stopped.emit(sess.meeting_id)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_stopped(self, meeting_id: int) -> None:
+        self.session = None
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("● Start meeting")
+        self.source_box.setEnabled(True)
+        self.level.setValue(0)
+        if self.segment_count:
+            self.generate_minutes(meeting_id)
+        self.show_meeting(meeting_id)
+        self.tabs.setCurrentIndex(1)
+
+    def tick(self) -> None:
+        if self.session and self.session.capture:
+            self.level.setValue(min(100, int(self.session.level * 400)))
+            s = int(time.monotonic() - self.t_start)
+            busy = f"  (processing {self.session.pending})" if self.session.pending > 1 else ""
+            self.elapsed.setText(f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}{busy}")
+
+    def on_segment(self, seg: Segment, speaker: str) -> None:
+        self.segment_count += 1
+        self.speaker_lines[seg.speaker_key] = self.speaker_lines.get(seg.speaker_key, 0) + 1
+        sb = self.live_view.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 30
+        self.live_view.append(segment_html(seg, speaker))
+        if at_bottom:
+            sb.setValue(sb.maximum())
+        if self.overlay and self.overlay.isVisible():
+            lang = self.settings.subtitle_language
+            text = seg.text if seg.lang == lang else seg.translations.get(lang) or seg.text
+            self.overlay.show_text(speaker, text)
+        self.on_speakers(self.session.speaker_names() if self.session else {})
+
+    def on_speakers(self, names: dict) -> None:
+        sel = self.live_speakers.currentItem()
+        sel_key = sel.data(Qt.UserRole) if sel else None
+        self.live_speakers.clear()
+        for k, n in sorted(names.items()):
+            it = QListWidgetItem(f"{n}   ({self.speaker_lines.get(k, 0)} lines)")
+            it.setData(Qt.UserRole, k)
+            it.setForeground(Qt.GlobalColor.black)
+            it.setIcon(_dot(speaker_color(k)))
+            self.live_speakers.addItem(it)
+            if k == sel_key:
+                self.live_speakers.setCurrentItem(it)
+        self.speaker_title.setText(f"<b>Speakers: {len(names)}</b>")
+
+    def _selected_live_key(self) -> int | None:
+        it = self.live_speakers.currentItem()
+        return it.data(Qt.UserRole) if it else None
+
+    def play_live_speaker(self) -> None:
+        key = self._selected_live_key()
+        clip = self.session.speaker_clip(key) if (self.session and key is not None) else None
+        self._play(clip)
+
+    def _play(self, clip) -> None:
+        if clip is None or len(clip) == 0:
+            QMessageBox.information(self, APP_NAME, "No voice sample yet for this speaker "
+                                    "(they need one sentence of at least 1.5 seconds).")
+            return
+        self.statusBar().showMessage(f"Playing {len(clip) / 16000:.0f} s of this speaker's voice…")
+        play_clip(clip, on_error=self.bridge.status.emit)
+
+    def rename_live_speaker(self) -> None:
+        key = self._selected_live_key()
+        if key is None or not self.session:
+            return
+        cur = self.session.speaker_names().get(key, "")
+        name, ok = QInputDialog.getText(self, "Rename speaker", "Name:", text=cur)
+        if ok and name.strip():
+            self.session.rename_speaker(key, name.strip())
+            self.on_speakers(self.session.speaker_names())
+
+    def merge_live_speaker(self) -> None:
+        key = self._selected_live_key()
+        if key is None or not self.session:
+            return
+        names = self.session.speaker_names()
+        others = [f"{n} [{k}]" for k, n in names.items() if k != key]
+        if not others:
+            return
+        choice, ok = QInputDialog.getItem(self, "Merge speakers",
+                                          f"“{names[key]}” is the same person as:", others, 0, False)
+        if ok:
+            into = int(choice.rsplit("[", 1)[1].rstrip("]"))
+            self.speaker_lines[into] = self.speaker_lines.get(into, 0) + self.speaker_lines.pop(key, 0)
+            self.session.merge_speakers(key, into)
+            self.on_speakers(self.session.speaker_names())
+
+    def remember_live_voice(self) -> None:
+        key = self._selected_live_key()
+        if key is None or not self.session:
+            return
+        c = self.session.tracker.clusters.get(key)
+        self._remember(c.name if c else "", c.centroid if c else None)
+
+    def _remember(self, name: str, emb) -> None:
+        if emb is None:
+            QMessageBox.information(self, APP_NAME, "Not enough speech from this speaker yet.")
+            return
+        if name.startswith("Speaker "):
+            name, ok = QInputDialog.getText(self, "Remember voice", "Name for this voice:")
+            if not ok or not name.strip():
+                return
+        self.store.remember_voice(name.strip(), emb)
+        self.statusBar().showMessage(f"Voice saved: {name}. It will be recognised in future meetings.")
+
+    def toggle_subtitles(self, on: bool) -> None:
+        if on:
+            if not self.overlay:
+                self.overlay = SubtitleOverlay(self.settings.subtitle_font_size, self.settings.subtitle_opacity)
+            self.overlay.show()
+        elif self.overlay:
+            self.overlay.hide()
+
+    # ================================================================== History tab
+    def _build_history(self) -> QWidget:
+        w = QWidget()
+        split = QSplitter(Qt.Horizontal, w)
+        lay = QVBoxLayout(w)
+        lay.addWidget(split)
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        self.search_edit = QLineEdit(placeholderText="Search all meetings (Arabic, English, Urdu)…")
+        self.search_edit.returnPressed.connect(self.run_search)
+        self.search_edit.textChanged.connect(lambda t: not t and self.refresh_history())
+        lv.addWidget(self.search_edit)
+        self.meeting_list = QListWidget()
+        self.meeting_list.currentItemChanged.connect(self._history_selected)
+        lv.addWidget(self.meeting_list)
+        split.addWidget(left)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        bar = QHBoxLayout()
+        self.btn_minutes = QPushButton("Generate minutes")
+        self.btn_minutes.clicked.connect(lambda: self.generate_minutes(self.current_meeting_id))
+        bar.addWidget(self.btn_minutes)
+        for text, fmt in (("Export Word", "docx"), ("Export PDF", "pdf"), ("Export Excel", "xlsx")):
+            btn = QPushButton(text)
+            btn.clicked.connect(lambda _=False, f=fmt: self.export(f))
+            bar.addWidget(btn)
+        for text, fn in (("Speakers…", self.edit_history_speakers), ("Rename", self.rename_meeting),
+                         ("Delete", self.delete_meeting)):
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            bar.addWidget(btn)
+        bar.addStretch(1)
+        rv.addLayout(bar)
+        self.meeting_view = QTextBrowser()
+        self.meeting_view.setOpenLinks(False)
+        rv.addWidget(self.meeting_view)
+        split.addWidget(right)
+        split.setSizes([330, 950])
+        return w
+
+    def refresh_history(self) -> None:
+        self.meeting_list.blockSignals(True)
+        self.meeting_list.clear()
+        for m in self.store.list_meetings():
+            mark = "✓" if m["has_minutes"] else "…"
+            it = QListWidgetItem(f"{m['title']}\n{m['started_at'].replace('T', ' ')[:16]}  ·  "
+                                 f"{m['speakers']} speakers  ·  minutes {mark}")
+            it.setData(Qt.UserRole, (m["id"], None))
+            self.meeting_list.addItem(it)
+            if m["id"] == self.current_meeting_id:
+                self.meeting_list.setCurrentItem(it)
+        self.meeting_list.blockSignals(False)
+
+    def run_search(self) -> None:
+        q = self.search_edit.text().strip()
+        if not q:
+            return self.refresh_history()
+        self.meeting_list.clear()
+        hits = self.store.search(q)
+        for h in hits:
+            it = QListWidgetItem(f"{h['title']}  ({h['started_at'][:10]})\n   {h['snippet']}")
+            it.setData(Qt.UserRole, (h["meeting_id"], h["segment_id"]))
+            self.meeting_list.addItem(it)
+        self.statusBar().showMessage(f"{len(hits)} results for “{q}”")
+
+    def _history_selected(self, it: QListWidgetItem | None, _prev=None) -> None:
+        if it:
+            mid, seg = it.data(Qt.UserRole)
+            self.show_meeting(mid, seg)
+
+    def show_meeting(self, meeting_id: int, segment_id: int | None = None) -> None:
+        m = self.store.get_meeting(meeting_id)
+        if not m:
+            return
+        self.current_meeting_id = meeting_id
+        self.meeting_view.setHtml(minutes_html(m) + "<hr/>" + transcript_html(m, segment_id))
+        if segment_id:
+            self.meeting_view.scrollToAnchor(f"seg{segment_id}")
+        self.btn_minutes.setText("Regenerate minutes" if m.minutes else "Generate minutes")
+
+    def generate_minutes(self, meeting_id: int | None) -> None:
+        if meeting_id is None:
+            return
+        if self.session:
+            QMessageBox.information(self, APP_NAME, "Stop the live meeting first.")
+            return
+        self.models.release()  # free GPU memory for the language model
+        self.btn_minutes.setEnabled(False)
+        writer = MinutesWriter(self.settings)
+        m = self.store.get_meeting(meeting_id)
+        b = self.bridge
+
+        def run():
+            try:
+                b.minutes_done.emit(meeting_id, writer.write(m, progress=b.status.emit))
+            except OllamaError as e:
+                b.minutes_failed.emit(meeting_id, str(e))
+            except Exception as e:
+                log.exception("minutes failed")
+                b.minutes_failed.emit(meeting_id, str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_minutes_done(self, meeting_id: int, minutes: dict) -> None:
+        self.store.set_minutes(meeting_id, minutes)
+        m = self.store.get_meeting(meeting_id)
+        if minutes.get("title") and m.title.startswith("Meeting 20"):
+            self.store.rename_meeting(meeting_id, minutes["title"])
+            self.store.save()
+        self.btn_minutes.setEnabled(True)
+        self.statusBar().showMessage("Minutes ready")
+        if self.current_meeting_id == meeting_id:
+            self.show_meeting(meeting_id)
+        self.refresh_history()
+
+    def on_minutes_failed(self, meeting_id: int, msg: str) -> None:
+        self.btn_minutes.setEnabled(True)
+        self.statusBar().showMessage("Minutes failed")
+        QMessageBox.warning(self, APP_NAME, f"Could not write the minutes:\n\n{msg}")
+
+    def export(self, fmt: str) -> None:
+        if self.current_meeting_id is None:
+            return
+        m = self.store.get_meeting(self.current_meeting_id)
+        default = Path.home() / "Documents" / f"{safe_filename((m.minutes or {}).get('title') or m.title)}.{fmt}"
+        filters = {"docx": "Word (*.docx)", "pdf": "PDF (*.pdf)", "xlsx": "Excel (*.xlsx)"}
+        path, _ = QFileDialog.getSaveFileName(self, "Export", str(default), filters[fmt])
+        if not path:
+            return
+        try:
+            {"docx": export_docx, "pdf": export_pdf, "xlsx": export_xlsx}[fmt](m, Path(path))
+        except Exception as e:
+            log.exception("export failed")
+            QMessageBox.critical(self, APP_NAME, f"Export failed: {e}")
+            return
+        self.statusBar().showMessage(f"Saved {path}")
+
+    def rename_meeting(self) -> None:
+        if self.current_meeting_id is None:
+            return
+        m = self.store.get_meeting(self.current_meeting_id)
+        title, ok = QInputDialog.getText(self, "Rename meeting", "Title:", text=m.title)
+        if ok and title.strip():
+            self.store.rename_meeting(m.id, title.strip())
+            self.store.save()
+            self.refresh_history()
+            self.show_meeting(m.id)
+
+    def delete_meeting(self) -> None:
+        if self.current_meeting_id is None:
+            return
+        m = self.store.get_meeting(self.current_meeting_id)
+        if QMessageBox.question(self, APP_NAME, f"Delete “{m.title}” permanently?") == QMessageBox.Yes:
+            self.store.delete_meeting(m.id)
+            self.current_meeting_id = None
+            self.meeting_view.clear()
+            self.refresh_history()
+
+    def edit_history_speakers(self) -> None:
+        if self.current_meeting_id is None:
+            return
+        m = self.store.get_meeting(self.current_meeting_id)
+        if not m.speakers:
+            return
+        lines = {}
+        for sg in m.segments:
+            lines[sg.speaker_key] = lines.get(sg.speaker_key, 0) + 1
+        regroup_item = "↻ Re-group all speakers of this meeting…"
+        items = [f"{n}  ({lines.get(k, 0)} lines) [{k}]" for k, n in sorted(m.speakers.items())] + [regroup_item]
+        choice, ok = QInputDialog.getItem(self, "Speakers", "Choose a speaker:", items, 0, False)
+        if not ok:
+            return
+        if choice == regroup_item:
+            return self.regroup_history_speakers(m.id)
+        items = items[:-1]
+        key = int(choice.rsplit("[", 1)[1].rstrip("]"))
+        while True:
+            action, ok = QInputDialog.getItem(self, "Speakers", f"{m.speakers[key]}:",
+                                              ["▶ Play voice", "Rename", "Merge into another speaker",
+                                               "Remember this voice"], 0, False)
+            if not ok:
+                return
+            if not action.startswith("▶"):
+                break
+            self._play(self.store.speaker_clip(m.id, key))
+        if action == "Rename":
+            name, ok = QInputDialog.getText(self, "Rename speaker", "Name:", text=m.speakers[key])
+            if ok and name.strip():
+                self.store.set_speaker(m.id, key, name.strip())
+        elif action.startswith("Merge"):
+            others = [i for i in items if not i.endswith(f"[{key}]")]
+            if not others:
+                return
+            target, ok = QInputDialog.getItem(self, "Merge", "Same person as:", others, 0, False)
+            if ok:
+                self.store.merge_speakers(m.id, key, int(target.rsplit("[", 1)[1].rstrip("]")))
+        else:
+            self._remember(m.speakers[key], self.store.speaker_embedding(m.id, key))
+        self.store.save()
+        self.show_meeting(m.id)
+
+    def regroup_history_speakers(self, meeting_id: int) -> None:
+        n, ok = QInputDialog.getInt(self, "Re-group speakers",
+                                    "How many people were in this meeting?\n(0 = detect automatically)",
+                                    self.settings.expected_speakers, 0, 30)
+        if not ok:
+            return
+        count = self.store.regroup_speakers(meeting_id, n, self.settings.regroup_threshold)
+        self.show_meeting(meeting_id)
+        self.refresh_history()
+        self.statusBar().showMessage(f"Grouped into {count} speakers. Names you gave were kept.")
+
+    # ================================================================== Settings tab
+    def _build_settings(self) -> QWidget:
+        s = self.settings
+        w = QWidget()
+        outer = QHBoxLayout(w)
+        col1, col2 = QVBoxLayout(), QVBoxLayout()
+        outer.addLayout(col1, 1)
+        outer.addLayout(col2, 1)
+
+        g = QGroupBox("Speech recognition")
+        f = QFormLayout(g)
+        self.s_whisper = QComboBox(editable=True)
+        self.s_whisper.addItems(["large-v3", "large-v3-turbo", "medium"])
+        self.s_whisper.setCurrentText(s.whisper_model)
+        f.addRow("Whisper model", self.s_whisper)
+        self.s_device = QComboBox()
+        self.s_device.addItems(["auto", "cuda", "cpu"])
+        self.s_device.setCurrentText(s.device)
+        f.addRow("Processor", self.s_device)
+        self.s_spoken = {code: QCheckBox(LANGUAGES[code]["name"]) for code in LANGUAGES}
+        row = QHBoxLayout()
+        for code, cb in self.s_spoken.items():
+            cb.setChecked(code in s.spoken_languages)
+            row.addWidget(cb)
+        f.addRow("Languages spoken", row)
+        col1.addWidget(g)
+
+        g = QGroupBox("Translation and subtitles")
+        f = QFormLayout(g)
+        self.s_targets = {code: QCheckBox(LANGUAGES[code]["name"]) for code in LANGUAGES}
+        row = QHBoxLayout()
+        for code, cb in self.s_targets.items():
+            cb.setChecked(code in s.translate_to)
+            row.addWidget(cb)
+        f.addRow("Translate into", row)
+        self.s_sub_lang = QComboBox()
+        for code, info in LANGUAGES.items():
+            self.s_sub_lang.addItem(info["name"], code)
+        self.s_sub_lang.setCurrentIndex(list(LANGUAGES).index(s.subtitle_language))
+        f.addRow("Subtitle language", self.s_sub_lang)
+        self.s_sub_size = QSpinBox(minimum=12, maximum=60, value=s.subtitle_font_size)
+        f.addRow("Subtitle size", self.s_sub_size)
+        col1.addWidget(g)
+
+        g = QGroupBox("Audio devices")
+        f = QFormLayout(g)
+        self.s_mic = QComboBox()
+        f.addRow("Microphone", self.s_mic)
+        self.s_spk = QComboBox()
+        f.addRow("Speakers / headset (for Teams, Zoom)", self.s_spk)
+        refresh = QPushButton("↻ Refresh devices")
+        refresh.setToolTip("Connected a Bluetooth headset? Click to list it.")
+        refresh.clicked.connect(self.refresh_devices)
+        f.addRow("", refresh)
+        self.refresh_devices()
+        self.s_vad = QDoubleSpinBox(minimum=0.1, maximum=0.9, singleStep=0.05, value=s.vad_threshold)
+        f.addRow("Speech sensitivity (lower = more sensitive)", self.s_vad)
+        col1.addWidget(g)
+        col1.addStretch(1)
+
+        g = QGroupBox("Speakers")
+        f = QFormLayout(g)
+        self.s_spk_thr = QDoubleSpinBox(minimum=0.15, maximum=0.9, singleStep=0.05, value=s.speaker_threshold)
+        self.s_spk_thr.setToolTip("Lower = fewer speakers (one person is less often split in two). "
+                                  "Higher = more speakers. Default 0.35.")
+        f.addRow("Speaker separation (lower = fewer speakers)", self.s_spk_thr)
+        self.s_voice_thr = QDoubleSpinBox(minimum=0.4, maximum=0.95, singleStep=0.05, value=s.voice_match_threshold)
+        f.addRow("Known-voice match", self.s_voice_thr)
+        self.voices_list = QListWidget()
+        f.addRow("Remembered voices", self.voices_list)
+        btn = QPushButton("Forget selected voice")
+        btn.clicked.connect(self.forget_voice)
+        f.addRow("", btn)
+        self._refresh_voices()
+        col2.addWidget(g)
+
+        g = QGroupBox("Meeting minutes (local AI via Ollama)")
+        f = QFormLayout(g)
+        self.s_llm = QComboBox(editable=True)
+        self.s_llm.addItems(["qwen3:8b", "qwen3:14b", "gemma3:12b", "qwen2.5:7b"])
+        self.s_llm.setCurrentText(s.llm_model)
+        f.addRow("Model", self.s_llm)
+        self.s_min_lang = QComboBox()
+        for code, info in LANGUAGES.items():
+            self.s_min_lang.addItem(info["name"], code)
+        self.s_min_lang.setCurrentIndex(list(LANGUAGES).index(s.minutes_language))
+        f.addRow("Minutes language", self.s_min_lang)
+        self.s_ollama = QLineEdit(s.ollama_url)
+        f.addRow("Ollama address", self.s_ollama)
+        col2.addWidget(g)
+
+        g = QGroupBox("Technical vocabulary (one per line)")
+        gv = QVBoxLayout(g)
+        uv = user_vocabulary()
+        gv.addWidget(QLabel("Extra terms (company names, systems, people):"))
+        self.s_terms = QPlainTextEdit("\n".join(uv.get("terms", [])))
+        self.s_terms.setMaximumHeight(90)
+        gv.addWidget(self.s_terms)
+        gv.addWidget(QLabel("Corrections  heard = correct   e.g.  فورتي جيت = FortiGate"))
+        self.s_corr = QPlainTextEdit("\n".join(f"{k} = {v}" for k, v in uv.get("corrections", {}).items()))
+        self.s_corr.setMaximumHeight(90)
+        gv.addWidget(self.s_corr)
+        col2.addWidget(g)
+
+        g = QGroupBox(f"Updates (this is version {__version__})")
+        f = QFormLayout(g)
+        self.s_repo = QLineEdit(s.update_repo, placeholderText="owner/name, e.g. honeysep89/meeting-assistant")
+        f.addRow("GitHub repository", self.s_repo)
+        self.s_autocheck = QCheckBox("Check for updates once a day when online")
+        self.s_autocheck.setChecked(s.check_updates)
+        f.addRow("", self.s_autocheck)
+        btn = QPushButton("Check for updates now")
+        btn.clicked.connect(lambda: (self.save_settings(), self.check_for_updates(user_asked=True)))
+        f.addRow("", btn)
+        col1.insertWidget(col1.count() - 1, g)  # above the stretch
+
+        save = QPushButton("Save settings")
+        save.clicked.connect(self.save_settings)
+        col2.addWidget(save)
+        info = QLabel(f"Data folder: {app_home()}\nAll meetings are stored encrypted on this PC only.")
+        info.setStyleSheet("color:#666;")
+        info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        col2.addWidget(info)
+        col2.addStretch(1)
+        return w
+
+    def save_settings(self) -> None:
+        s = self.settings
+        s.whisper_model = self.s_whisper.currentText().strip()
+        s.device = self.s_device.currentText()
+        s.spoken_languages = [c for c, cb in self.s_spoken.items() if cb.isChecked()] or ["ar", "en"]
+        s.translate_to = [c for c, cb in self.s_targets.items() if cb.isChecked()]
+        s.subtitle_language = self.s_sub_lang.currentData()
+        s.subtitle_font_size = self.s_sub_size.value()
+        s.mic_device = self.s_mic.currentData()
+        s.speaker_device = self.s_spk.currentData()
+        s.vad_threshold = self.s_vad.value()
+        s.speaker_threshold = self.s_spk_thr.value()
+        s.voice_match_threshold = self.s_voice_thr.value()
+        s.llm_model = self.s_llm.currentText().strip()
+        s.minutes_language = self.s_min_lang.currentData()
+        s.ollama_url = self.s_ollama.text().strip().rstrip("/")
+        s.update_repo = self.s_repo.text().strip().strip("/")
+        s.check_updates = self.s_autocheck.isChecked()
+        s.save()
+        terms = [t.strip() for t in self.s_terms.toPlainText().splitlines() if t.strip()]
+        corr = {}
+        for line in self.s_corr.toPlainText().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip() and v.strip():
+                    corr[k.strip()] = v.strip()
+        save_user_vocabulary(terms, corr)
+        self.models.release()  # reload with new settings next meeting
+        if self.overlay:
+            self.overlay.deleteLater()
+            self.overlay = None
+            self.sub_btn.setChecked(False)
+        self.statusBar().showMessage("Settings saved")
+
+    def refresh_devices(self) -> None:
+        devs = list_devices()
+        for box, names, saved in ((self.s_mic, devs["mics"], self.settings.mic_device),
+                                  (self.s_spk, devs["speakers"], self.settings.speaker_device)):
+            current = box.currentData() if box.count() else saved
+            box.blockSignals(True)
+            box.clear()
+            box.addItem("Windows default", "")
+            for n in names:
+                box.addItem(n, n)
+            if current and box.findData(current) < 0:
+                box.addItem(f"{current} (not connected)", current)
+            box.setCurrentIndex(max(0, box.findData(current)))
+            box.blockSignals(False)
+        self.statusBar().showMessage(f"Found {len(devs['mics'])} microphones and {len(devs['speakers'])} outputs")
+
+    # ================================================================== updates
+    def check_for_updates(self, user_asked: bool) -> None:
+        s = self.settings
+        if not s.update_repo:
+            if user_asked:
+                QMessageBox.information(self, APP_NAME, "Enter the GitHub repository for updates first "
+                                        "(Settings → Updates), e.g. yourname/meeting-assistant.")
+            return
+        if not user_asked:
+            today = time.strftime("%Y-%m-%d")
+            if not s.check_updates or s.last_update_check == today:
+                return
+            s.last_update_check = today
+            s.save()
+        b = self.bridge
+
+        def run():
+            try:
+                b.update_found.emit(updater.check(s.update_repo), user_asked)
+            except Exception as e:
+                log.info("update check failed: %s", e)
+                b.update_failed.emit(str(e), user_asked)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_update_found(self, info, user_asked: bool) -> None:
+        if info is None:
+            if user_asked:
+                QMessageBox.information(self, APP_NAME, f"You have the latest version ({__version__}).")
+            return
+        if not user_asked and info.version == self.settings.skipped_version:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"Version {info.version} is available (you have {__version__}).")
+        box.setInformativeText("Install it now? The app restarts. Your meetings, settings and models are kept.")
+        box.setDetailedText(info.notes or "No release notes.")
+        install = box.addButton("Install now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        skip = box.addButton("Skip this version", QMessageBox.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            self.settings.skipped_version = info.version
+            self.settings.save()
+        elif box.clickedButton() is install:
+            self.install_update(info)
+
+    def on_update_failed(self, msg: str, user_asked: bool) -> None:
+        if self._update_dialog:
+            self._update_dialog.close()
+            self._update_dialog = None
+        if user_asked:
+            QMessageBox.warning(self, APP_NAME, f"Update problem:\n\n{msg}")
+
+    def install_update(self, info) -> None:
+        ok, why = updater.can_self_update()
+        if not ok:
+            QMessageBox.information(self, APP_NAME, f"{why}\n\nDownload it yourself from:\n{info.page_url}")
+            return
+        if self.session:
+            QMessageBox.information(self, APP_NAME, "Stop the live meeting first, then install the update.")
+            return
+        from PySide6.QtWidgets import QProgressDialog
+        self._update_cancel = False
+        dlg = QProgressDialog(f"Downloading version {info.version}…", "Cancel", 0, 100, self)
+        dlg.setWindowTitle(APP_NAME)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.canceled.connect(lambda: setattr(self, "_update_cancel", True))
+        dlg.show()
+        self._update_dialog = dlg
+        b = self.bridge
+
+        def run():
+            try:
+                z = updater.download(info, progress=b.update_progress.emit, cancelled=lambda: self._update_cancel)
+                b.update_ready.emit(updater.stage(z, info.version), info.version)
+            except Exception as e:
+                log.exception("update download failed")
+                b.update_failed.emit(str(e), True)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_update_progress(self, done: int, total: int) -> None:
+        if self._update_dialog and total:
+            self._update_dialog.setValue(int(done * 100 / total))
+            self._update_dialog.setLabelText(f"Downloading… {done / 1e6:.1f} of {total / 1e6:.1f} MB")
+
+    def on_update_ready(self, staged, version: str) -> None:
+        if self._update_dialog:
+            self._update_dialog.close()
+            self._update_dialog = None
+        QMessageBox.information(self, APP_NAME, f"Version {version} is ready. The app will now close, install "
+                                "the update and open again (this can take a minute).")
+        self.store.save()
+        updater.launch_installer(staged, version)
+        QApplication.instance().quit()
+
+    def _refresh_voices(self) -> None:
+        self.voices_list.clear()
+        self.voices_list.addItems(sorted(self.store.known_voices()))
+
+    def forget_voice(self) -> None:
+        it = self.voices_list.currentItem()
+        if it:
+            self.store.forget_voice(it.text())
+            self._refresh_voices()
+
+    # ================================================================== shutdown
+    def closeEvent(self, e) -> None:
+        if self.session:
+            if QMessageBox.question(self, APP_NAME, "A meeting is running. Stop and save it?") != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.store.set_notes(self.session.meeting_id, self.notes_edit.toPlainText())
+            self.session.stop()
+        if self.overlay:
+            self.overlay.close()
+        self.store.save()
+        e.accept()
+
+
+def _dot(color: str) -> QIcon:
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+    pm = QPixmap(12, 12)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(1, 1, 10, 10)
+    p.end()
+    return QIcon(pm)
+
+
+def _setup_logging() -> None:
+    logdir = app_home() / "logs"
+    logdir.mkdir(exist_ok=True)
+    h = RotatingFileHandler(logdir / "app.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[h, logging.StreamHandler()],
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+def main() -> None:
+    import os
+    if sys.stdout is None:  # started with pythonw.exe: give libraries somewhere to print
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")  # never reach the internet at runtime
+    _setup_logging()
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setFont(QFont("Segoe UI", 10))
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())

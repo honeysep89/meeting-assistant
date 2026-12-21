@@ -1,0 +1,31 @@
+# Publishes a release when a tag like v0.3.0 is pushed.
+# The app's updater downloads the zip + .sha256 attached here.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fast tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          pip install -r requirements.txt -r requirements-dev.txt
+          QT_QPA_PLATFORM=offscreen pytest -q
+      - name: Build zip
+        run: python tools/make_release.py "$GITHUB_REF_NAME"
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 --title "Meeting Assistant ${GITHUB_REF_NAME#v}" --notes-file notes.md
