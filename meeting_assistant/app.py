@@ -26,7 +26,7 @@ from .pipeline import MeetingSession, Models
 from .storage import Segment, Store
 from .ui.widgets import SubtitleOverlay, minutes_html, segment_html, speaker_color, transcript_html
 from .vocab import save_user_vocabulary, user_vocabulary
-from . import updater
+from . import outlook, updater
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ class Bridge(QObject):
     update_failed = Signal(str, bool)
     update_progress = Signal(int, int)
     update_ready = Signal(object, str)       # staged folder, version
+    calendar_loaded = Signal(object, bool)   # list[CalendarMeeting], user asked
 
 
 class MainWindow(QMainWindow):
@@ -90,6 +91,10 @@ class MainWindow(QMainWindow):
         b.update_failed.connect(self.on_update_failed)
         b.update_progress.connect(self.on_update_progress)
         b.update_ready.connect(self.on_update_ready)
+        b.calendar_loaded.connect(self.on_calendar_loaded)
+        self.today_meetings: list = []
+        self.chosen_cal = None          # Outlook meeting picked for the next recording
+        self._cal_loading = False
         self._update_dialog = None
         self._update_cancel = False
 
@@ -119,6 +124,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, APP_NAME, "The update could not be installed and the previous version "
                                     f"was restored.\n\n{res.get('error', '')}")
         self.check_for_updates(user_asked=False)
+        self.load_calendar(user_asked=False)
+        self.cal_timer = QTimer(self, interval=5 * 60 * 1000, timeout=lambda: self.load_calendar(False))
+        self.cal_timer.start()
 
     # ================================================================== Live tab
     def _build_live(self) -> QWidget:
@@ -126,6 +134,12 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(w)
         top = QHBoxLayout()
         self.title_edit = QLineEdit(placeholderText="Meeting title (optional)")
+        self.cal_btn = QPushButton("📅 Calendar")
+        self.cal_btn.setToolTip("Pick today's meeting from your Outlook calendar: fills the title and "
+                                "offers the invited people as speaker names.")
+        self.cal_btn.clicked.connect(lambda: self.load_calendar(user_asked=True))
+        self.cal_label = QLabel("")
+        self.cal_label.setStyleSheet("color:#1F4E79;")
         self.source_box = QComboBox()
         for label, key in SOURCES:
             self.source_box.addItem(label, key)
@@ -147,12 +161,14 @@ class MainWindow(QMainWindow):
         self.people.setToolTip("How many people are in the meeting. The app will not create more speakers "
                                "than this. Leave on Auto if you are not sure.")
         self.people.valueChanged.connect(self._people_changed)
-        for wd in (self.title_edit, self.source_box, QLabel("People"), self.people, self.start_btn, self.sub_btn,
+        for wd in (self.title_edit, self.cal_btn, self.source_box, QLabel("People"), self.people, self.start_btn,
+                   self.sub_btn,
                    QLabel("Level"), self.level, self.elapsed):
             top.addWidget(wd)
-        top.setStretch(0, 2)
-        top.setStretch(1, 2)
+        top.setStretch(0, 3)
+        top.setStretch(2, 2)
         v.addLayout(top)
+        v.addWidget(self.cal_label)
 
         split = QSplitter(Qt.Horizontal)
         self.live_view = QTextBrowser()
@@ -194,7 +210,11 @@ class MainWindow(QMainWindow):
     def start_meeting(self) -> None:
         self.settings.audio_source = self.source_box.currentData()
         self.settings.save()
-        title = self.title_edit.text().strip() or time.strftime("Meeting %Y-%m-%d %H:%M")
+        typed = self.title_edit.text().strip()
+        cal = self.chosen_cal
+        if cal is None and self.settings.use_outlook and not typed:
+            cal = outlook.current_meeting(self.today_meetings)  # the meeting on now, if any
+        title = typed or (cal.subject if cal else "") or time.strftime("Meeting %Y-%m-%d %H:%M")
         self.live_view.clear()
         self.live_speakers.clear()
         self.notes_edit.clear()
@@ -206,6 +226,9 @@ class MainWindow(QMainWindow):
         self.session = MeetingSession(self.settings, self.models, self.store, title,
                                       on_segment=b.segment.emit, on_speakers=b.speakers.emit,
                                       on_status=b.status.emit)
+        self.session.calendar = cal.to_dict() if cal else None
+        if cal:
+            self.cal_label.setText(f"📅 Linked to “{cal.subject}” · invited: {', '.join(cal.people) or '—'}")
 
         def run():
             try:
@@ -243,6 +266,9 @@ class MainWindow(QMainWindow):
 
     def on_stopped(self, meeting_id: int) -> None:
         self.session = None
+        self.chosen_cal = None
+        self.title_edit.clear()
+        self._update_cal_label()
         self.start_btn.setEnabled(True)
         self.start_btn.setText("● Start meeting")
         self.source_box.setEnabled(True)
@@ -291,6 +317,69 @@ class MainWindow(QMainWindow):
         it = self.live_speakers.currentItem()
         return it.data(Qt.UserRole) if it else None
 
+    def _ask_name(self, current: str, invited: list[str]) -> tuple[str, bool]:
+        """Name picker: invited people and remembered voices first, or type any name."""
+        choices = [current] + [n for n in invited if n != current]
+        choices += [n for n in sorted(self.store.known_voices()) if n not in choices]
+        label = "Pick an invited person or type a name:" if invited else "Name:"
+        return QInputDialog.getItem(self, "Rename speaker", label, choices, 0, True)
+
+    # ------------------------------------------------------------------ Outlook calendar
+    def load_calendar(self, user_asked: bool) -> None:
+        if not self.settings.use_outlook:
+            if user_asked:
+                QMessageBox.information(self, APP_NAME, "Turn on “Use my Outlook calendar” in Settings first.")
+            return
+        if self._cal_loading or (self.session and not user_asked):
+            return
+        self._cal_loading = True
+        if user_asked:
+            self.statusBar().showMessage("Reading today's meetings from Outlook…")
+        b = self.bridge
+
+        def run():
+            try:
+                meetings = outlook.meetings_for()
+            except Exception:
+                log.exception("calendar read failed")
+                meetings = []
+            b.calendar_loaded.emit(meetings, user_asked)
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_calendar_loaded(self, meetings: list, user_asked: bool) -> None:
+        self._cal_loading = False
+        self.today_meetings = meetings
+        if user_asked:
+            if not meetings:
+                QMessageBox.information(self, APP_NAME, "No meetings found today in Outlook.\n\nThis works with the "
+                                        "classic Outlook desktop app (not the “new Outlook”). Outlook must be "
+                                        "set up on this PC.")
+            else:
+                none = "— No calendar meeting —"
+                now = outlook.current_meeting(meetings)
+                labels = [m.label() for m in meetings]
+                idx = meetings.index(now) if now in meetings else 0
+                choice, ok = QInputDialog.getItem(self, "Today's meetings", "Which meeting are you recording?",
+                                                  labels + [none], idx, False)
+                if ok:
+                    self.chosen_cal = None if choice == none else meetings[labels.index(choice)]
+                    if self.chosen_cal:
+                        self.title_edit.setText(self.chosen_cal.subject)
+            self.statusBar().showMessage(f"{len(meetings)} meetings in today's calendar")
+        self._update_cal_label()
+
+    def _update_cal_label(self) -> None:
+        if self.session:
+            return
+        cal = self.chosen_cal
+        if cal:
+            self.cal_label.setText(f"📅 Next recording: “{cal.subject}” {cal.start:%H:%M}–{cal.end:%H:%M} · "
+                                   f"invited: {', '.join(cal.people) or '—'}")
+            return
+        now = outlook.current_meeting(self.today_meetings) if self.settings.use_outlook else None
+        self.cal_label.setText(f"📅 In your calendar now: “{now.subject}” ({len(now.people)} invited) – "
+                               "used automatically if you leave the title empty" if now else "")
+
     def play_live_speaker(self) -> None:
         key = self._selected_live_key()
         clip = self.session.speaker_clip(key) if (self.session and key is not None) else None
@@ -309,7 +398,8 @@ class MainWindow(QMainWindow):
         if key is None or not self.session:
             return
         cur = self.session.speaker_names().get(key, "")
-        name, ok = QInputDialog.getText(self, "Rename speaker", "Name:", text=cur)
+        invited = outlook_people(self.session.calendar) if self.session.calendar else []
+        name, ok = self._ask_name(cur, invited or [])
         if ok and name.strip():
             self.session.rename_speaker(key, name.strip())
             self.on_speakers(self.session.speaker_names())
@@ -542,7 +632,7 @@ class MainWindow(QMainWindow):
                 break
             self._play(self.store.speaker_clip(m.id, key))
         if action == "Rename":
-            name, ok = QInputDialog.getText(self, "Rename speaker", "Name:", text=m.speakers[key])
+            name, ok = self._ask_name(m.speakers[key], m.invitees)
             if ok and name.strip():
                 self.store.set_speaker(m.id, key, name.strip())
         elif action.startswith("Merge"):
@@ -672,10 +762,13 @@ class MainWindow(QMainWindow):
         gv.addWidget(self.s_corr)
         col2.addWidget(g)
 
-        g = QGroupBox(f"Updates (this is version {__version__})")
+        g = QGroupBox(f"Calendar and updates (this is version {__version__})")
         f = QFormLayout(g)
         self.s_repo = QLineEdit(s.update_repo, placeholderText="owner/name, e.g. honeysep89/meeting-assistant")
         f.addRow("GitHub repository", self.s_repo)
+        self.s_outlook = QCheckBox("Use my Outlook calendar (classic Outlook) for titles and invitees")
+        self.s_outlook.setChecked(s.use_outlook)
+        f.addRow("", self.s_outlook)
         self.s_autocheck = QCheckBox("Check for updates once a day when online")
         self.s_autocheck.setChecked(s.check_updates)
         f.addRow("", self.s_autocheck)
@@ -712,6 +805,7 @@ class MainWindow(QMainWindow):
         s.ollama_url = self.s_ollama.text().strip().rstrip("/")
         s.update_repo = self.s_repo.text().strip().strip("/")
         s.check_updates = self.s_autocheck.isChecked()
+        s.use_outlook = self.s_outlook.isChecked()
         s.save()
         terms = [t.strip() for t in self.s_terms.toPlainText().splitlines() if t.strip()]
         corr = {}
@@ -861,6 +955,16 @@ class MainWindow(QMainWindow):
             self.overlay.close()
         self.store.save()
         e.accept()
+
+
+def outlook_people(calendar: dict) -> list[str]:
+    names, seen = [], set()
+    for n in [calendar.get("organizer", "")] + [a["name"] for a in calendar.get("attendees", [])
+                                                if not a.get("declined")]:
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            names.append(n)
+    return names
 
 
 def _dot(color: str) -> QIcon:

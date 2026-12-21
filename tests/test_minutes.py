@@ -82,3 +82,13 @@ def test_transcript_lines():
     lines = transcript_lines(meeting())
     assert lines[0].startswith("[00:00:00] Ahmed: لازم") and "=>" in lines[0]
     assert "=>" not in lines[1]
+
+
+def test_minutes_prompt_includes_calendar(ollama):
+    m = meeting()
+    m.segments = m.segments[:2]
+    m.calendar = {"subject": "Firewall upgrade review", "organizer": "Ahmed Al-Qahtani",
+                  "attendees": [{"name": "Sara Khan"}, {"name": "Faisal", "declined": True}]}
+    MinutesWriter(Settings(ollama_url=ollama)).write(m)
+    user = REQUESTS[-1]["messages"][1]["content"]
+    assert "Invited: Ahmed Al-Qahtani, Sara Khan." in user and "Faisal" not in user

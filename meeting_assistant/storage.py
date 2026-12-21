@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS meetings (
     ended_at TEXT,
     source TEXT,
     minutes_json TEXT,
-    notes TEXT DEFAULT ''
+    notes TEXT DEFAULT '',
+    calendar_json TEXT
 );
 CREATE TABLE IF NOT EXISTS speakers (
     meeting_id INTEGER NOT NULL,
@@ -85,6 +86,19 @@ class Meeting:
     notes: str
     speakers: dict[int, str]
     segments: list[Segment]
+    calendar: dict | None = None   # Outlook meeting: subject, start, end, organizer, attendees…
+
+    @property
+    def invitees(self) -> list[str]:
+        if not self.calendar:
+            return []
+        names, seen = [], set()
+        for n in [self.calendar.get("organizer", "")] + [a["name"] for a in self.calendar.get("attendees", [])
+                                                         if not a.get("declined")]:
+            if n and n.lower() not in seen:
+                seen.add(n.lower())
+                names.append(n)
+        return names
 
 
 def _emb_to_blob(e: np.ndarray | None) -> bytes | None:
@@ -116,6 +130,8 @@ class Store:
             self.db.execute("ALTER TABLE segments ADD COLUMN embedding BLOB")
         if "clip" not in cols("speakers"):
             self.db.execute("ALTER TABLE speakers ADD COLUMN clip BLOB")
+        if "calendar_json" not in cols("meetings"):
+            self.db.execute("ALTER TABLE meetings ADD COLUMN calendar_json TEXT")
 
     # ------------------------------------------------------------ persistence
     def save(self) -> None:
@@ -164,6 +180,18 @@ class Store:
             self._touch()
         self.save()
 
+    def set_calendar(self, meeting_id: int, calendar: dict | None) -> None:
+        """Link a meeting to its Outlook calendar entry (title, time, organizer, invitees)."""
+        with self.lock:
+            self.db.execute("UPDATE meetings SET calendar_json=? WHERE id=?",
+                            (json.dumps(calendar, ensure_ascii=False) if calendar else None, meeting_id))
+            if calendar:
+                self.db.execute("DELETE FROM search WHERE meeting_id=? AND segment_id=-1", (meeting_id,))
+                people = " ".join([calendar.get("organizer", "")] + [a["name"] for a in calendar.get("attendees", [])])
+                self.db.execute("INSERT INTO search(body, meeting_id, segment_id) VALUES (?,?,-1)",
+                                (f"{calendar.get('subject', '')} {people}", meeting_id))
+            self._touch()
+
     def set_notes(self, meeting_id: int, notes: str) -> None:
         with self.lock:
             self.db.execute("UPDATE meetings SET notes=? WHERE id=?", (notes, meeting_id))
@@ -193,7 +221,7 @@ class Store:
     def get_meeting(self, meeting_id: int) -> Meeting | None:
         with self.lock:
             r = self.db.execute(
-                "SELECT id,title,started_at,ended_at,source,minutes_json,notes FROM meetings WHERE id=?",
+                "SELECT id,title,started_at,ended_at,source,minutes_json,notes,calendar_json FROM meetings WHERE id=?",
                 (meeting_id,)).fetchone()
             if not r:
                 return None
@@ -206,7 +234,7 @@ class Store:
                         "WHERE meeting_id=? ORDER BY idx", (meeting_id,))]
         return Meeting(id=r[0], title=r[1], started_at=r[2], ended_at=r[3], source=r[4] or "",
                        minutes=json.loads(r[5]) if r[5] else None, notes=r[6] or "",
-                       speakers=speakers, segments=segs)
+                       speakers=speakers, segments=segs, calendar=json.loads(r[7]) if r[7] else None)
 
     # ------------------------------------------------------------ segments
     def add_segment(self, meeting_id: int, seg: Segment) -> int:

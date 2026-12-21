@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0] - 2026-12-21
+
+### Outlook calendar
+- New **📅 Calendar** button on the Live tab. It lists today's meetings from your Outlook calendar. Pick one to fill in
+  the title and link the recording to it.
+- If you leave the title empty, the app uses the calendar meeting that is on right now (or starts within 15 minutes)
+  automatically. The line under the title shows which meeting will be used.
+- When you rename a speaker, the invited people are offered as names to pick from (you can still type any name).
+- The minutes are told who organised the meeting and who was invited, so action items get real names more often.
+- Word, PDF and Excel exports show an "Invited" line. History search also finds meetings by invitee name.
+- Works with the classic Outlook desktop app, with no sign-in and no internet. With the "new Outlook" or without Outlook
+  the button simply reports that no meetings were found. Turn it off in Settings if you prefer.
+
 ## [0.2.0] - 2026-12-21
 
 ### Speakers

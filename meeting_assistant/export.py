@@ -41,6 +41,10 @@ def _participants(m: Meeting) -> str:
     return ", ".join(names)
 
 
+def _invited(m: Meeting) -> str:
+    return ", ".join(m.invitees)
+
+
 def _date_line(m: Meeting) -> str:
     end = f" – {m.ended_at[11:16]}" if m.ended_at else ""
     return f"{m.started_at[:10]}  {m.started_at[11:16]}{end}"
@@ -92,6 +96,8 @@ def export_docx(m: Meeting, path: Path, include_transcript: bool = True) -> Path
     rtlize(h, sec["title"])
     para(f"Date: {_date_line(m)}", color=(90, 90, 90))
     para(f"Participants: {_participants(m)}", color=(90, 90, 90))
+    if m.invitees:
+        para(f"Invited: {_invited(m)}", color=(90, 90, 90))
 
     if m.minutes:
         doc.add_heading("Summary", level=1)
@@ -235,7 +241,10 @@ def export_pdf(m: Meeting, path: Path, include_transcript: bool = True) -> Path:
 
     sec = _sections(m)
     story = [P(sec["title"], "title"), P(f"Date: {_date_line(m)}", "meta"),
-             P(f"Participants: {_participants(m)}", "meta"), Spacer(1, 6)]
+             P(f"Participants: {_participants(m)}", "meta")]
+    if m.invitees:
+        story.append(P(f"Invited: {_invited(m)}", "meta"))
+    story.append(Spacer(1, 6))
     if m.minutes:
         story += [P("Summary", "h"), P(sec["summary"], "body")]
         for label, key in (("Key points", "key_points"), ("Decisions", "decisions"),
@@ -302,6 +311,7 @@ def export_xlsx(m: Meeting, path: Path) -> Path:
     ws.title = "Summary"
     ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 18, 100
     rows = [("Title", sec["title"]), ("Date", _date_line(m)), ("Participants", _participants(m)),
+            ("Invited", _invited(m)),
             ("Summary", sec["summary"]), ("Key points", "\n".join(f"• {k}" for k in sec["key_points"])),
             ("Decisions", "\n".join(f"• {d}" for d in sec["decisions"])),
             ("Open questions", "\n".join(f"• {q}" for q in sec["open_questions"])),

@@ -70,6 +70,7 @@ class MeetingSession:
         self.settings, self.models, self.store = settings, models, store
         self.on_segment, self.on_speakers, self.on_status = on_segment, on_speakers, on_status
         self.title = title
+        self.calendar: dict | None = None   # Outlook meeting linked to this recording
         self.meeting_id: int | None = None
         self.capture: AudioCapture | None = None
         self.tracker: SpeakerTracker | None = None
@@ -94,6 +95,8 @@ class MeetingSession:
             sample_rate=TARGET_SR, num_threads=1)
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
         self.meeting_id = self.store.create_meeting(self.title, self.settings.audio_source, datetime.now())
+        if self.calendar:
+            self.store.set_calendar(self.meeting_id, self.calendar)
         self.store.save()
         self.capture = AudioCapture(self.settings.audio_source, self.settings.mic_device,
                                     self.settings.speaker_device, on_error=self.on_status)

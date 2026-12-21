@@ -152,6 +152,12 @@ class MinutesWriter:
         speakers = ", ".join(sorted(set(meeting.speakers.values()))) or "unknown"
         header = (f"Meeting date: {date} ({weekday}). Working week in Saudi Arabia is Sunday-Thursday.\n"
                   f"Participants (speaker labels): {speakers}\nCurrent title: {meeting.title}\n")
+        if meeting.calendar:
+            cal = meeting.calendar
+            header += (f"Calendar invitation: \"{cal.get('subject', '')}\" organised by {cal.get('organizer') or 'unknown'}.\n"
+                       f"Invited: {', '.join(meeting.invitees) or 'unknown'}.\n"
+                       "Speakers still called 'Speaker N' are unidentified; when the transcript makes clear who an "
+                       "invitee is (e.g. they are addressed by name), use that name as the owner of their tasks.\n")
         if meeting.notes.strip():
             header += f"Notes typed by the user during the meeting:\n{meeting.notes.strip()}\n"
         parts = _chunks(lines, 20000)

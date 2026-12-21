@@ -69,6 +69,8 @@ class Settings:
     subtitle_language: str = "en"
     subtitle_font_size: int = 26
     subtitle_opacity: float = 0.80
+    # Outlook calendar (classic Outlook desktop app)
+    use_outlook: bool = True
     # Updates
     update_repo: str = "honeysep89/meeting-assistant"  # GitHub repository that publishes releases
     check_updates: bool = True

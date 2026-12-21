@@ -40,6 +40,9 @@ with errors, useful if something goes wrong.)
 - When the meeting stops, all voices are grouped again using the whole meeting, and tiny
   "speakers" with one or two short lines are merged into the closest real speaker. Names you
   gave are kept.
+- **📅 Calendar** lists today's meetings from classic Outlook (no sign-in, offline). Pick one to use
+  its title and invite list; with the title left empty, the meeting on right now is used
+  automatically. Invited people are offered as names when you rename a speaker.
 - Type your own notes on the right; they are given to the AI with the transcript.
 - Press **Stop meeting**. The minutes are written automatically (1–3 minutes).
 
