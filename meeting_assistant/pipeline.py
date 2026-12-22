@@ -23,6 +23,7 @@ from .speakers import SpeakerTracker
 from .storage import Segment, Store
 from .translate import Translator
 from .vocab import load_vocabulary
+from .voice import VoiceEngine
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,12 @@ class Models:
         self.translator: Translator | None = None
         self.speakers_ready = False
         self.settings_sig = None
+        self.voice: VoiceEngine | None = None   # CPU only, so release() keeps it
+
+    def load_voice(self) -> VoiceEngine:
+        if self.voice is None:
+            self.voice = VoiceEngine()
+        return self.voice
 
     def load(self, settings: Settings, status=lambda s: None) -> None:
         sig = (settings.whisper_model, settings.device, settings.translation_model)

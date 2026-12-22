@@ -46,6 +46,15 @@ with errors, useful if something goes wrong.)
 - Type your own notes on the right; they are given to the AI with the transcript.
 - Press **Stop meeting**. The minutes are written automatically (1–3 minutes).
 
+**Conversation tab** (two-way voice translation, face to face)
+- Press **Start conversation** and talk normally, one person at a time. Your Urdu or English is spoken in Arabic;
+  the other person's Arabic is spoken to you in the language chosen in **I want to hear**.
+- Pause briefly after each sentence or two. The translation starts after the pause. The status bar shows how long it took.
+- **Who is talking**: leave on **Auto**. If the app picks the wrong language, press **Me** or **Other person**.
+- Choose the microphone and where each person hears the translation at the bottom of the tab.
+- Keep **Pause the microphone while a translation plays** on when you use loudspeakers. While it is on, wait for the
+  translation to finish before you talk. Turn it off only with headphones or an echo-cancelling speakerphone.
+
 **History tab**: search every meeting in Arabic, English or Urdu, open a meeting, regenerate
 the minutes, and **Export Word / PDF / Excel**. **Speakers…** lets you play, rename, merge or
 remember a speaker, or **Re-group all speakers** with a number of people. The Excel file has
@@ -74,6 +83,7 @@ version is restored. See [RELEASING.md](RELEASING.md) for how new versions are p
 | Translation Arabic ⇄ English, → Urdu | Meta NLLB-200 1.3B (CTranslate2 int8), Saudi-Arabic input | GPU |
 | Voice activity | Silero VAD (sherpa-onnx) | CPU |
 | Speaker detection / voice recognition | CAM++ speaker embeddings (sherpa-onnx) | CPU |
+| Spoken translation | Supertonic 3 (Arabic, English) and Piper "fasih" (Urdu) via sherpa-onnx | CPU |
 | Minutes | Qwen3 8B via Ollama | GPU |
 | Storage | SQLite + FTS5 search, AES-256-GCM encrypted, key protected by Windows DPAPI | – |
 
@@ -93,6 +103,9 @@ version is restored. See [RELEASING.md](RELEASING.md) for how new versions are p
 - Accuracy on Gulf dialect is good for clear speech and weaker for fast, overlapping or
   very colloquial speech. Translation is sentence-by-sentence machine translation.
 - Speaker separation works per sentence. Two people talking at once become one line.
+- Conversation mode translates after each pause, not word by word. Arabic is spoken in Modern Standard Arabic, not Gulf
+  dialect. Urdu speech is recognised less accurately than Arabic and English, and Urdu has one male voice.
+- Do not rely on it alone for medical, legal or financial matters: machine translation makes mistakes.
 - NLLB-200 is licensed CC-BY-NC 4.0 (fine for personal use, not for selling the app).
 
 ## Development

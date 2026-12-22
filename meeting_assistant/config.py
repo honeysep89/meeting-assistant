@@ -69,6 +69,16 @@ class Settings:
     subtitle_language: str = "en"
     subtitle_font_size: int = 26
     subtitle_opacity: float = 0.80
+    # Conversation (two-way voice translation)
+    conv_hear: str = "en"                   # language I hear: en | ur
+    conv_mic: str = ""                      # empty = Windows default
+    conv_my_output: str = ""                # where I hear the translation
+    conv_their_output: str = ""             # where the other person hears Arabic
+    conv_my_voice: str = "female"           # female | male (Urdu has one male voice)
+    conv_their_voice: str = "male"
+    conv_pause_mic: bool = True             # ignore the microphone while a translation plays
+    conv_silence_s: float = 0.5             # pause that ends a sentence
+    conv_save: bool = True                  # keep the text in History
     # Outlook calendar (classic Outlook desktop app)
     use_outlook: bool = True
     # Updates
