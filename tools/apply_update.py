@@ -2,7 +2,7 @@
 
 Standard library only, because it replaces the app's own files. Steps:
 wait for the app to exit -> back up program files -> copy the new files -> update Python
-packages if requirements.txt changed -> start the app again. On any failure the backup
+packages (also ones an earlier hand install left out) -> start the app again. On any failure the backup
 is restored. Your data folder (meetings, settings, voices, models) is never touched.
 """
 from __future__ import annotations
@@ -117,12 +117,10 @@ def main() -> int:
             shutil.rmtree(backup)
         backup.mkdir(parents=True)
         copy_tree(dst, backup)
-        old_req = (dst / "requirements.txt").read_bytes() if (dst / "requirements.txt").exists() else b""
         copy_tree(src, dst)
         remove_stale(src, dst)
-        if (dst / "requirements.txt").read_bytes() != old_req:
-            log(home, "requirements changed: installing packages")
-            run_pip(dst, home)
+        log(home, "checking packages")      # needs no internet when everything is there
+        run_pip(dst, home)
         manifest = src / "update.json"
         if manifest.exists() and json.loads(manifest.read_text("utf-8")).get("download_models"):
             py = dst / ".venv" / "Scripts" / "python.exe"

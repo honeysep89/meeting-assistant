@@ -17,6 +17,7 @@ from ..audio import list_devices
 from ..config import LANGUAGES
 from ..conversation import ME, THEM, ConversationSession, Turn
 from ..voice import download_voices, missing_voices
+from .widgets import ProblemBanner
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +110,8 @@ class ConversationTab(QWidget):
         self.state = QLabel()
         self.state.setFont(QFont("Segoe UI", 13, QFont.Bold))
         v.addWidget(self.state)
+        self.banner = ProblemBanner()
+        v.addWidget(self.banner)
 
         split = QSplitter(Qt.Horizontal)
         self.my_view, self.their_view = QTextBrowser(), QTextBrowser()
@@ -286,6 +289,7 @@ class ConversationTab(QWidget):
 
     # ------------------------------------------------------------------ live updates
     def tick(self) -> None:
+        self.banner.show_problem(self.session.problem if self.session else "")
         if self.session and self.session.capture:
             self.level.setValue(min(100, int(self.session.level * 400)))
 

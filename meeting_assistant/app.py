@@ -25,9 +25,9 @@ from .minutes import MinutesWriter, OllamaError
 from .pipeline import MeetingSession, Models
 from .storage import Segment, Store
 from .ui.conversation_tab import ConversationTab
-from .ui.widgets import SubtitleOverlay, minutes_html, segment_html, speaker_color, transcript_html
+from .ui.widgets import ProblemBanner, SubtitleOverlay, minutes_html, segment_html, speaker_color, transcript_html
 from .vocab import save_user_vocabulary, user_vocabulary
-from . import outlook, updater
+from . import outlook, packages, updater
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ class Bridge(QObject):
     update_failed = Signal(str, bool)
     update_progress = Signal(int, int)
     update_ready = Signal(object, str)       # staged folder, version
+    repaired = Signal(str)                   # error text, empty when it worked
     calendar_loaded = Signal(object, bool)   # list[CalendarMeeting], user asked
 
 
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         b.update_failed.connect(self.on_update_failed)
         b.update_progress.connect(self.on_update_progress)
         b.update_ready.connect(self.on_update_ready)
+        b.repaired.connect(self.on_repaired)
         b.calendar_loaded.connect(self.on_calendar_loaded)
         self.today_meetings: list = []
         self.chosen_cal = None          # Outlook meeting picked for the next recording
@@ -135,10 +137,45 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, APP_NAME, "The update could not be installed and the previous version "
                                     f"was restored.\n\n{res.get('error', '')}")
+        self.offer_repair()
         self.check_for_updates(user_asked=False)
         self.load_calendar(user_asked=False)
         self.cal_timer = QTimer(self, interval=5 * 60 * 1000, timeout=lambda: self.load_calendar(False))
         self.cal_timer.start()
+
+    # ================================================================== repair
+    def offer_repair(self) -> None:
+        """Copying a new version over the old one by hand leaves out the libraries it needs."""
+        missing = packages.missing()
+        if not missing:
+            return
+        log.warning("missing packages: %s", ", ".join(missing))
+        if QMessageBox.question(self, APP_NAME, "Some parts of the app are not installed, so some features will not "
+                                f"work:\n\n{', '.join(missing)}\n\nInstall them now? This needs internet and takes "
+                                "about a minute.") != QMessageBox.Yes:
+            return
+        self.start_btn.setEnabled(False)
+        self.conversation.start_btn.setEnabled(False)
+        self.statusBar().showMessage("Installing missing parts…")
+        b = self.bridge
+
+        def run():
+            try:
+                packages.install()
+                b.repaired.emit("")
+            except Exception as e:
+                log.exception("repair failed")
+                b.repaired.emit(str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_repaired(self, error: str) -> None:
+        self.start_btn.setEnabled(True)
+        self.conversation.start_btn.setEnabled(True)
+        if error:
+            QMessageBox.warning(self, APP_NAME, f"The missing parts could not be installed:\n\n{error}\n\n"
+                                "Close the app and run setup.bat with internet.")
+        else:
+            QMessageBox.information(self, APP_NAME, "The missing parts are installed. Close the app and open it again.")
 
     # ================================================================== Live tab
     def _build_live(self) -> QWidget:
@@ -181,6 +218,8 @@ class MainWindow(QMainWindow):
         top.setStretch(2, 2)
         v.addLayout(top)
         v.addWidget(self.cal_label)
+        self.banner = ProblemBanner()
+        v.addWidget(self.banner)
 
         split = QSplitter(Qt.Horizontal)
         self.live_view = QTextBrowser()
@@ -292,6 +331,7 @@ class MainWindow(QMainWindow):
 
     def tick(self) -> None:
         self.conversation.tick()
+        self.banner.show_problem(self.session.problem if self.session else "")
         if self.session and self.session.capture:
             self.level.setValue(min(100, int(self.session.level * 400)))
             s = int(time.monotonic() - self.t_start)

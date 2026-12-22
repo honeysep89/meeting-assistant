@@ -94,7 +94,11 @@ def speakable(text: str, lang: str) -> str:
     text = text.translate(_EASTERN_DIGITS)
     text = re.sub(r"(?<=\d)[,٬](?=\d{3})", "", text)
     if lang == "ar":
-        from num2words import num2words
+        try:
+            from num2words import num2words
+        except ImportError:     # incomplete installation: digits are better than no voice at all
+            log.warning("num2words is not installed; numbers are read as digits")
+            return text
 
         def word(m: re.Match) -> str:
             try:

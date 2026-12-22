@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.2] - 2026-12-22
+
+### Recording
+- Fixed: if the microphone chosen in Settings was not connected (for example a Bluetooth headset that is switched off),
+  the meeting recorded nothing. The app now uses the Windows default microphone and tells you so.
+- An orange warning stays on screen while the microphone is not working or is completely silent.
+- If a headset disconnects during a meeting, the app continues with the Windows default microphone. In Teams and Zoom
+  meetings the other people are still recorded even when no microphone works.
+- Computer audio is no longer confused with the microphone of a headset that has the same name.
+
+### Conversation
+- Fixed: no Arabic voice when a part of the app was missing after installing by hand.
+- If the chosen loudspeaker or headset is not connected, the translation plays on the Windows default one.
+
+### Installation
+- The app checks its own parts when it opens and offers to install what is missing. Updates do the same.
+
 ## [0.4.1] - 2026-12-22
 
 ### Updates

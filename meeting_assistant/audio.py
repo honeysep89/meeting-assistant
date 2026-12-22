@@ -22,6 +22,10 @@ log = logging.getLogger(__name__)
 TARGET_SR = 16000
 CAPTURE_SR = 48000
 BLOCK_S = 0.1
+RETRY_S = 2.0           # pause before a failed device is tried again
+STALL_S = 0.5           # a source that delivers nothing for this long no longer sets the pace
+SILENT_S = 20.0         # a microphone without any signal for this long is reported
+SILENT_PEAK = 1e-4      # a working microphone is noisier than this, even in a quiet room
 
 
 def _lowpass_kernel(taps: int = 63, cutoff: float = 7600 / CAPTURE_SR) -> np.ndarray:
@@ -45,6 +49,16 @@ class Resampler48to16:
         out = y[self.phase::3]
         self.phase = (self.phase - len(y)) % 3
         return out
+
+
+def _find_device(name: str, devices: list, default):
+    """The device chosen in Settings, or the Windows default when it is not connected.
+    Returns (device, name of the missing device or "")."""
+    if not name:
+        return default(), ""
+    found = next((d for d in devices if d.name == name), None) or \
+        next((d for d in devices if name in d.name), None)
+    return (found, "") if found else (default(), name)
 
 
 def play_clip(clip: np.ndarray, samplerate: int = TARGET_SR, on_error=None) -> None:
@@ -83,7 +97,9 @@ class VoicePlayer:
             import ctypes
             ctypes.windll.ole32.CoInitializeEx(None, 0)
         import soundcard as sc
-        speaker = sc.get_speaker(self.device) if self.device else sc.default_speaker()
+        speaker, missing = _find_device(self.device, sc.all_speakers() if self.device else [], sc.default_speaker)
+        if missing:
+            log.warning("output %s is not connected; using %s", missing, speaker.name)
         self._player = speaker.player(samplerate=self.samplerate, channels=1, blocksize=2048)
         self._out = self._player.__enter__()
         self._free = getattr(self._out, "_render_available_frames", None)   # Windows backend only
@@ -135,24 +151,37 @@ class _SourceThread(threading.Thread):
         self.open_recorder = open_recorder
         self.out, self.lock, self.stop_evt, self.on_error = out, lock, stop, on_error
         self.label = name
+        self.problem = ""       # shown to the user while it lasts
 
     def run(self):
         if os.name == "nt":  # WASAPI needs COM initialised on every thread that records
             import ctypes
             ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
-        rs = Resampler48to16()
         frames = int(CAPTURE_SR * BLOCK_S)
-        try:
-            with self.open_recorder() as rec:
-                while not self.stop_evt.is_set():
-                    data = rec.record(numframes=frames)
-                    mono = data.mean(axis=1) if data.ndim == 2 else data
-                    y = rs(mono)
-                    with self.lock:
-                        self.out.append(y)
-        except Exception as e:
-            log.exception("capture %s failed", self.label)
-            self.on_error(f"{self.label} capture failed: {e}")
+        last_error = ""
+        while not self.stop_evt.is_set():   # a Bluetooth headset can drop out and come back
+            try:
+                recorder, notice = self.open_recorder()
+                rs = Resampler48to16()
+                with recorder as rec:
+                    while not self.stop_evt.is_set():
+                        data = rec.record(numframes=frames)
+                        if self.problem != notice or last_error:
+                            self.problem, last_error = notice, ""
+                            log.info("capture %s running%s", self.label, f": {notice}" if notice else "")
+                        mono = data.mean(axis=1) if data.ndim == 2 else data
+                        y = rs(mono)
+                        with self.lock:
+                            self.out.append(y)
+            except Exception as e:
+                if self.stop_evt.is_set():
+                    break
+                if str(e) != last_error:    # once, not on every retry
+                    last_error = str(e)
+                    log.exception("capture %s failed", self.label)
+                    self.on_error(f"{self.label} capture failed: {e}")
+                self.problem = f"{self.label} is not working, so it is not being recorded. Trying again…"
+                self.stop_evt.wait(RETRY_S)
 
 
 class AudioCapture:
@@ -164,34 +193,50 @@ class AudioCapture:
         self.on_error = on_error or (lambda msg: log.error(msg))
         self.chunks: queue.Queue[np.ndarray] = queue.Queue()
         self.level = 0.0
+        self._sources: list[_SourceThread] = []
+        self._mic_silent = False
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._buffers: dict[str, collections.deque] = {}
         self._lock = threading.Lock()
 
+    @property
+    def problem(self) -> str:
+        """What is wrong with the sound right now, in words for the user. Empty when all is well."""
+        out = [t.problem for t in self._sources if t.problem]
+        if self._mic_silent and not any(t.problem for t in self._sources if t.label == "Microphone"):
+            out.append("The microphone is silent. Check that it is not muted, or choose another one in Settings.")
+        return "\n".join(out)
+
     def _mic_recorder(self):
         import soundcard as sc
-        mic = sc.get_microphone(self.mic_name) if self.mic_name else sc.default_microphone()
-        return mic.recorder(samplerate=CAPTURE_SR, channels=1, blocksize=1024)
+        mic, missing = _find_device(self.mic_name, sc.all_microphones() if self.mic_name else [],
+                                    sc.default_microphone)
+        notice = f"“{missing}” is not connected. Using “{mic.name}” as the microphone instead." if missing else ""
+        return mic.recorder(samplerate=CAPTURE_SR, channels=1, blocksize=1024), notice
 
     def _loopback_recorder(self):
         import soundcard as sc
-        spk = sc.get_speaker(self.speaker_name) if self.speaker_name else sc.default_speaker()
-        loop = sc.get_microphone(id=str(spk.name), include_loopback=True)
-        return loop.recorder(samplerate=CAPTURE_SR, blocksize=1024)
+        spk, missing = _find_device(self.speaker_name, sc.all_speakers() if self.speaker_name else [],
+                                    sc.default_speaker)
+        # by id: a headset's microphone can have the same name as its speaker
+        loop = sc.get_microphone(id=spk.id, include_loopback=True)
+        notice = f"“{missing}” is not connected. Recording the sound of “{spk.name}” instead." if missing else ""
+        return loop.recorder(samplerate=CAPTURE_SR, blocksize=1024), notice
 
     def start(self) -> None:
         self._stop.clear()
+        self._sources = []
         if self.source in ("mic", "both"):
             self._buffers["mic"] = collections.deque()
-            self._threads.append(_SourceThread("Microphone", self._mic_recorder, self._buffers["mic"],
+            self._sources.append(_SourceThread("Microphone", self._mic_recorder, self._buffers["mic"],
                                                self._lock, self._stop, self.on_error))
         if self.source in ("system", "both"):
             self._buffers["system"] = collections.deque()
-            self._threads.append(_SourceThread("System audio", self._loopback_recorder, self._buffers["system"],
+            self._sources.append(_SourceThread("System audio", self._loopback_recorder, self._buffers["system"],
                                                self._lock, self._stop, self.on_error))
         mixer = threading.Thread(target=self._mix_loop, daemon=True, name="audio-mixer")
-        self._threads.append(mixer)
+        self._threads = [*self._sources, mixer]
         for t in self._threads:
             t.start()
 
@@ -224,15 +269,17 @@ class AudioCapture:
 
     def _mix_loop(self) -> None:
         """Every 100 ms emit one block. The microphone (if any) sets the pace; loopback
-        audio is mixed in when available (Windows sends nothing while the PC is silent)."""
+        audio is mixed in when available (Windows sends nothing while the PC is silent).
+        If the microphone stops delivering, the computer audio sets the pace until it is back."""
         n = int(TARGET_SR * BLOCK_S)
         clock = "mic" if "mic" in self._buffers else "system"
-        next_t = time.monotonic()
+        next_t = mic_heard = time.monotonic()
         while not self._stop.is_set():
             with self._lock:
-                ready = self._size(self._buffers[clock]) >= n
-                if not ready and clock == "system" and time.monotonic() - next_t > 0.5:
-                    ready = True  # silence on system audio: keep time moving
+                on_clock = ready = self._size(self._buffers[clock]) >= n
+                stalled = not ready and time.monotonic() - next_t > STALL_S
+                if stalled:     # system: silence, keep time moving; mic: go on with the computer audio
+                    ready = clock == "system" or any(self._size(b) >= n for b in self._buffers.values())
                 if ready:
                     blocks = []
                     for name, buf in self._buffers.items():
@@ -240,10 +287,16 @@ class AudioCapture:
                             while self._size(buf) > n * 2:
                                 buf.popleft()
                         blocks.append(self._take(buf, n))
+                        if name == "mic" and on_clock and np.max(np.abs(blocks[-1])) > SILENT_PEAK:
+                            mic_heard = time.monotonic()
+            self._mic_silent = clock == "mic" and time.monotonic() - mic_heard > SILENT_S
             if not ready:
+                if stalled:
+                    self.level = 0.0
                 time.sleep(0.02)
                 continue
-            next_t = time.monotonic()
+            if on_clock or clock == "system":
+                next_t = time.monotonic()
             mixed = np.sum(blocks, axis=0) if len(blocks) > 1 else blocks[0]
             peak = float(np.max(np.abs(mixed))) if len(mixed) else 0.0
             if peak > 1.0:
