@@ -10,7 +10,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .config import LANGUAGES
-from .minutes import fmt_time
+from .minutes import fmt_time, tasks_by_person
 from .storage import Meeting
 
 _RTL_RE = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")
@@ -30,7 +30,9 @@ def _sections(m: Meeting) -> dict:
         "summary": mins.get("summary", ""),
         "key_points": mins.get("key_points", []),
         "decisions": mins.get("decisions", []),
-        "action_items": mins.get("action_items", []),
+        "action_items": [a for _, tasks in tasks_by_person(mins) for a in tasks],   # person by person
+        "me": mins.get("me", ""),
+        "my_tasks": [a for a in mins.get("action_items") or [] if a.get("mine")],
         "open_questions": mins.get("open_questions", []),
         "next_meeting": mins.get("next_meeting", ""),
     }
@@ -91,6 +93,16 @@ def export_docx(m: Meeting, path: Path, include_transcript: bool = True) -> Path
         rtlize(p, text)
         return p
 
+    def task_table(tasks, titles, keys):
+        t = doc.add_table(rows=1, cols=len(titles) + 1)
+        t.style = "Light Grid Accent 1"
+        for c, txt in zip(t.rows[0].cells, ("#", *titles)):
+            c.text = txt
+        for i, a in enumerate(tasks, 1):
+            for c, txt in zip(t.add_row().cells, (str(i), *(a.get(k, "") for k in keys))):
+                c.text = txt
+                rtlize(c.paragraphs[0], txt)
+
     sec = _sections(m)
     h = doc.add_heading(sec["title"], level=0)
     rtlize(h, sec["title"])
@@ -100,6 +112,9 @@ def export_docx(m: Meeting, path: Path, include_transcript: bool = True) -> Path
         para(f"Invited: {_invited(m)}", color=(90, 90, 90))
 
     if m.minutes:
+        if sec["my_tasks"]:
+            doc.add_heading(f"Tasks for {sec['me']}", level=1)
+            task_table(sec["my_tasks"], ("Task", "Asked by", "Deadline"), ("task", "assigned_by", "deadline"))
         doc.add_heading("Summary", level=1)
         para(sec["summary"])
         for label, key in (("Key points", "key_points"), ("Decisions", "decisions"),
@@ -110,15 +125,7 @@ def export_docx(m: Meeting, path: Path, include_transcript: bool = True) -> Path
                     para(item, style="List Bullet")
         if sec["action_items"]:
             doc.add_heading("Action items", level=1)
-            t = doc.add_table(rows=1, cols=4)
-            t.style = "Light Grid Accent 1"
-            for c, txt in zip(t.rows[0].cells, ("#", "Action", "Owner", "Deadline")):
-                c.text = txt
-            for i, a in enumerate(sec["action_items"], 1):
-                row = t.add_row().cells
-                for c, txt in zip(row, (str(i), a.get("task", ""), a.get("owner", ""), a.get("deadline", ""))):
-                    c.text = txt
-                    rtlize(c.paragraphs[0], txt)
+            task_table(sec["action_items"], ("Action", "Owner", "Deadline"), ("task", "owner", "deadline"))
         if sec["next_meeting"]:
             doc.add_heading("Next meeting", level=1)
             para(sec["next_meeting"])
@@ -239,6 +246,19 @@ def export_pdf(m: Meeting, path: Path, include_transcript: bool = True) -> Path:
             html = ("• " if bullet else "") + escape(text)
         return Paragraph(html, st)
 
+    def task_table(tasks, titles, keys):
+        cw = [8 * mm, width * 0.52, width * 0.2, width * 0.28 - 8 * mm]
+        data = [[P(h, "cell") for h in ("#", *titles)]]
+        data += [[P(str(i), "cell"), *(P(a.get(k, ""), "cell", w=w) for k, w in zip(keys, cw[1:]))]
+                 for i, a in enumerate(tasks, 1)]
+        t = Table(data, colWidths=cw, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DDEBF7")),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#9DC3E6")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        return t
+
     sec = _sections(m)
     story = [P(sec["title"], "title"), P(f"Date: {_date_line(m)}", "meta"),
              P(f"Participants: {_participants(m)}", "meta")]
@@ -246,6 +266,9 @@ def export_pdf(m: Meeting, path: Path, include_transcript: bool = True) -> Path:
         story.append(P(f"Invited: {_invited(m)}", "meta"))
     story.append(Spacer(1, 6))
     if m.minutes:
+        if sec["my_tasks"]:
+            story += [P(f"Tasks for {sec['me']}", "h"),
+                      task_table(sec["my_tasks"], ("Task", "Asked by", "Deadline"), ("task", "assigned_by", "deadline"))]
         story += [P("Summary", "h"), P(sec["summary"], "body")]
         for label, key in (("Key points", "key_points"), ("Decisions", "decisions"),
                            ("Open questions and risks", "open_questions")):
@@ -254,18 +277,7 @@ def export_pdf(m: Meeting, path: Path, include_transcript: bool = True) -> Path:
                 story += [P(i, "body", bullet=True) for i in sec[key]]
         if sec["action_items"]:
             story.append(P("Action items", "h"))
-            cw = [8 * mm, width * 0.52, width * 0.2, width * 0.28 - 8 * mm]
-            data = [[P(h, "cell") for h in ("#", "Action", "Owner", "Deadline")]]
-            for i, a in enumerate(sec["action_items"], 1):
-                data.append([P(str(i), "cell"), P(a.get("task", ""), "cell", w=cw[1]),
-                             P(a.get("owner", ""), "cell", w=cw[2]), P(a.get("deadline", ""), "cell", w=cw[3])])
-            t = Table(data, colWidths=cw, repeatRows=1)
-            t.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DDEBF7")),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#9DC3E6")),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ]))
-            story.append(t)
+            story.append(task_table(sec["action_items"], ("Action", "Owner", "Deadline"), ("task", "owner", "deadline")))
         if sec["next_meeting"]:
             story += [P("Next meeting", "h"), P(sec["next_meeting"], "body")]
     if m.notes.strip():
@@ -323,6 +335,13 @@ def export_xlsx(m: Meeting, path: Path) -> Path:
         v = str(row[1].value or "")
         row[1].alignment = Alignment(wrap_text=True, vertical="top",
                                      horizontal="right" if is_rtl(v) else "left")
+
+    if sec["my_tasks"]:
+        ws = wb.create_sheet("My tasks")
+        header(ws, ["#", "Task", "Asked by", "Deadline", "Status"], [5, 70, 22, 26, 14])
+        for i, a in enumerate(sec["my_tasks"], 1):
+            ws.append([i, a.get("task", ""), a.get("assigned_by", ""), a.get("deadline", ""), "Open"])
+        align(ws)
 
     ws = wb.create_sheet("Action items")
     header(ws, ["#", "Action", "Owner", "Deadline", "Status"], [5, 70, 22, 26, 14])

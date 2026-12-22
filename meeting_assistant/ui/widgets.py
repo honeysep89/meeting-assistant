@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QLabel, QSizeGrip, QVBoxLayout, QWidget, QHBoxLayo
 
 from ..config import LANGUAGES
 from ..export import is_rtl
-from ..minutes import fmt_time
+from ..minutes import fmt_time, tasks_by_person
 from ..storage import Meeting, Segment
 
 SPEAKER_COLORS = ["#1F77B4", "#D62728", "#2CA02C", "#9467BD", "#FF7F0E", "#17BECF",
@@ -26,8 +26,12 @@ def _p(text: str, style: str = "") -> str:
     return f'<p dir="{d}" align="{align}" style="margin:2px 0;{style}">{escape(text)}</p>'
 
 
-def segment_html(seg: Segment, speaker: str, highlight: str = "") -> str:
-    color = speaker_color(seg.speaker_key)
+ME_COLOR = "#00695C"
+
+
+def segment_html(seg: Segment, speaker: str, highlight: str = "", me: bool = False) -> str:
+    color = ME_COLOR if me else speaker_color(seg.speaker_key)
+    speaker += " (me)" if me else ""
     lang = LANGUAGES.get(seg.lang, {"name": seg.lang})["name"]
     head = (f'<p dir="ltr" align="left" style="margin:10px 0 0 0;"><span style="color:{color};font-weight:bold;">{escape(speaker)}</span>'
             f' <span style="color:#888;font-size:small;">{fmt_time(seg.start)} · {lang}</span></p>')
@@ -35,33 +39,55 @@ def segment_html(seg: Segment, speaker: str, highlight: str = "") -> str:
     trs = "".join(
         _p(f"{tr}", "color:#555;font-size:13px;")
         for _l, tr in seg.translations.items() if tr)
-    bg = ' bgcolor="#FFF6C8"' if highlight else ""
+    bg = ' bgcolor="#FFF6C8"' if highlight else ' bgcolor="#E6F4F1"' if me else ""
     # a table cell isolates each line's text direction from the previous one
     return f'<table width="100%" cellspacing="0" cellpadding="0"><tr><td{bg}>{head}{body}{trs}</td></tr></table>'
 
 
-def minutes_html(m: Meeting) -> str:
+def _task_table(tasks: list[dict], columns: list[tuple[str, str, int]]) -> str:
+    def cell(text: str) -> str:
+        d = "rtl" if is_rtl(text) else "ltr"
+        return f'<td dir="{d}" align="{"right" if d == "rtl" else "left"}">{escape(text)}</td>'
+    head = "".join(f'<th align="left" width="{w}%">{label}</th>' for label, _, w in columns)
+    rows = "".join("<tr>" + "".join(cell(a.get(key, "") or "—") for _, key, _ in columns) + "</tr>" for a in tasks)
+    return (f'<table border="1" cellspacing="0" cellpadding="5" width="100%"><tr bgcolor="#DDEBF7">{head}</tr>{rows}</table>')
+
+
+def tasks_html(mins: dict) -> str:
+    """My tasks first, then everybody's tasks, person by person."""
+    out, me = [], mins.get("me", "")
+    if me:
+        mine = [a for a in mins.get("action_items") or [] if a.get("mine")]
+        out.append(f'<h3 style="color:{ME_COLOR};">My tasks ({len(mine)})</h3>')
+        out.append(_task_table(mine, [("What I have to do", "task", 60), ("Asked by", "assigned_by", 18),
+                                      ("Deadline", "deadline", 22)]) if mine
+                   else "<p>Nobody gave you a task in this meeting.</p>")
+    people = tasks_by_person(mins)
+    if people:
+        out.append("<h3>Tasks by person</h3>")
+        for name, tasks in people:
+            who = f"{name} (me)" if me and name == me else name
+            out.append(f'<p style="margin:10px 0 3px 0;"><b>{escape(who)}</b> · {len(tasks)}</p>')
+            out.append(_task_table(tasks, [("Task", "task", 60), ("Asked by", "assigned_by", 18),
+                                           ("Deadline", "deadline", 22)]))
+    return "".join(out)
+
+
+def minutes_html(m: Meeting, missing: str = "No minutes yet. Click “Generate minutes”.") -> str:
     out = [f"<h2>{escape((m.minutes or {}).get('title') or m.title)}</h2>",
            f'<p style="color:#666;">{escape(m.started_at.replace("T", " "))}'
            f' · {len(set(s.speaker_key for s in m.segments))} speakers · {len(m.segments)} lines</p>']
     mins = m.minutes
     if not mins:
-        out.append('<p style="color:#a60;"><i>No minutes yet. Click “Generate minutes”.</i></p>')
+        out.append('<p style="color:#a60;"><i>' + escape(missing) + '</i></p>')
     else:
+        out.append(tasks_html(mins))
         out.append("<h3>Summary</h3>" + _p(mins.get("summary", "")))
         for label, key in (("Key points", "key_points"), ("Decisions", "decisions"),
                            ("Open questions and risks", "open_questions")):
             items = mins.get(key) or []
             if items:
                 out.append(f"<h3>{label}</h3>" + "".join(_p("• " + i) for i in items))
-        acts = mins.get("action_items") or []
-        if acts:
-            rows = "".join(
-                f"<tr><td>{i}</td><td>{escape(a.get('task', ''))}</td><td>{escape(a.get('owner', ''))}</td>"
-                f"<td>{escape(a.get('deadline', ''))}</td></tr>" for i, a in enumerate(acts, 1))
-            out.append('<h3>Action items</h3><table border="1" cellspacing="0" cellpadding="4" width="100%">'
-                       "<tr style='background:#DDEBF7;'><th>#</th><th>Action</th><th>Owner</th><th>Deadline</th></tr>"
-                       f"{rows}</table>")
         if mins.get("next_meeting"):
             out.append("<h3>Next meeting</h3>" + _p(mins["next_meeting"]))
     if m.notes.strip():
@@ -74,7 +100,7 @@ def transcript_html(m: Meeting, highlight_segment: int | None = None) -> str:
     for s in m.segments:
         name = m.speakers.get(s.speaker_key, f"Speaker {s.speaker_key}")
         anchor = f'<a name="seg{s.id}"></a>'
-        parts.append(anchor + segment_html(s, name, "x" if s.id == highlight_segment else ""))
+        parts.append(anchor + segment_html(s, name, "x" if s.id == highlight_segment else "", m.is_me(s.speaker_key)))
     return "".join(parts)
 
 

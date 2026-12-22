@@ -55,6 +55,19 @@ with errors, useful if something goes wrong.)
 - Keep **Pause the microphone while a translation plays** on when you use loudspeakers. While it is on, wait for the
   translation to finish before you talk. Turn it off only with headphones or an echo-cancelling speakerphone.
 
+**Recordings tab** (the sound of your meetings)
+- Every meeting is recorded, encrypted, on this PC. Pick one to listen to it; **Reduce background noise** removes fans and
+  air conditioning while you listen.
+- **Analyze** goes through the recording again, offline: it finds the moments where the speaker changes, counts the people,
+  recognises you and the voices you saved, writes the text and translation, and then a summary with the tasks of each
+  person. Set **People** if you know how many spoke. Tick **Remove noise first** only for
+  recordings with loud steady noise. The result is kept apart from the live transcript in History.
+- **Save audio…** writes a normal WAV file (not encrypted). **Delete audio** removes the recording and its analysis.
+- Tell the people in the meeting that it is being recorded.
+
+**My voice**: press the green line on the Live tab (or Settings → Speakers → *My name and voice*), type your name and talk
+for 20 seconds. Your lines are then marked **(me)**, and the minutes start with **My tasks**.
+
 **History tab**: search every meeting in Arabic, English or Urdu, open a meeting, regenerate
 the minutes, and **Export Word / PDF / Excel**. **Speakers…** lets you play, rename, merge or
 remember a speaker, or **Re-group all speakers** with a number of people. The Excel file has
@@ -84,6 +97,7 @@ version is restored. See [RELEASING.md](RELEASING.md) for how new versions are p
 | Translation Arabic ⇄ English, → Urdu | Meta NLLB-200 1.3B (CTranslate2 int8), Saudi-Arabic input | GPU |
 | Voice activity | Silero VAD (sherpa-onnx) | CPU |
 | Speaker detection / voice recognition | CAM++ speaker embeddings (sherpa-onnx) | CPU |
+| Recording analysis | pyannote segmentation 3.0 (speaker changes), GTCRN (noise reduction while listening) | CPU |
 | Spoken translation | Supertonic 3 (Arabic, English) and Piper "fasih" (Urdu) via sherpa-onnx | CPU |
 | Minutes | Qwen3 8B via Ollama | GPU |
 | Storage | SQLite + FTS5 search, AES-256-GCM encrypted, key protected by Windows DPAPI | – |
@@ -97,7 +111,8 @@ version is restored. See [RELEASING.md](RELEASING.md) for how new versions are p
   `key.bin` (DPAPI-protected key: only your Windows account on this PC can open it),
   `models\`, `settings.json`, `vocabulary.json`, `logs\`. Back up `meetings.db.enc`
   **and** `key.bin` together. The backup can only be opened by the same Windows user.
-- Audio is not recorded to disk. Only the text is kept.
+- `recordings\` holds the audio of each meeting, encrypted with the same key (about 60 MB an hour). Turn it off in Settings
+  → Audio devices. With it off, only the text and a 6-second voice sample per speaker are kept.
 
 ## Limits
 

@@ -61,6 +61,10 @@ class Settings:
     speaker_threshold: float = 0.35         # live: voice similarity to join an existing speaker
     regroup_threshold: float = 0.30         # after the meeting: similarity to keep lines together
     voice_match_threshold: float = 0.62     # similarity to auto-name a known voice
+    my_name: str = ""                       # the app's user; also the name of their voiceprint
+    my_other_names: str = ""                # how people address them, e.g. "Ali, علي" (comma separated)
+    # Recording
+    save_audio: bool = True                 # keep the encrypted sound of each meeting
     # Minutes
     ollama_url: str = "http://127.0.0.1:11434"
     llm_model: str = "qwen3:8b"
