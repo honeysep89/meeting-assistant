@@ -8,6 +8,7 @@ import pytest
 from meeting_assistant.asr import AsrResult
 from meeting_assistant.config import Settings
 from meeting_assistant.pipeline import MeetingSession, Models
+from meeting_assistant.recording import Recording, recording_path
 from meeting_assistant.speakers import SpeakerTracker
 from meeting_assistant.storage import Store
 from tests.conftest import have_models, tts
@@ -96,5 +97,19 @@ def test_pipeline_end_to_end(models, monkeypatch):
     assert seg0.start == pytest.approx(1.0, abs=0.3)
     m = Store().get_meeting(mid)
     assert len(m.segments) == 3 and m.ended_at and len(m.speakers) == 2
+    rec = Recording(recording_path(mid), store.key)     # the sound of the whole meeting was kept
+    assert rec.seconds == pytest.approx(len(audio) / 16000, abs=0.1)
+    assert np.abs(rec.read() / 32767 - audio[:rec.samples]).max() < 1e-3
     s.rename_speaker(1, "Ahmed")
     assert Store().get_meeting(mid).speakers[1] == "Ahmed"
+
+
+def test_nothing_is_recorded_when_switched_off(models, monkeypatch):
+    import meeting_assistant.pipeline as pl
+    monkeypatch.setattr(pl, "AudioCapture", lambda *a, **k: FakeCapture(np.zeros(16000, np.float32)))
+    models_ = Models()
+    models_.load = lambda *a: None
+    s = MeetingSession(Settings(save_audio=False), models_, Store(), "Test", *[lambda *a: None] * 3)
+    mid = s.start()
+    s.stop()
+    assert not recording_path(mid).exists()

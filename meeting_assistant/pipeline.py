@@ -19,6 +19,7 @@ import numpy as np
 from .asr import Transcriber
 from .audio import TARGET_SR, AudioCapture
 from .config import Settings, models_dir
+from .recording import RecordingWriter
 from .speakers import SpeakerTracker
 from .storage import Segment, Store
 from .translate import Translator
@@ -81,6 +82,7 @@ class MeetingSession:
         self.meeting_id: int | None = None
         self.capture: AudioCapture | None = None
         self.tracker: SpeakerTracker | None = None
+        self.recorder: RecordingWriter | None = None
         self._utterances: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -93,7 +95,8 @@ class MeetingSession:
         import sherpa_onnx
 
         self.models.load(self.settings, self.on_status)
-        self.tracker = SpeakerTracker(self.settings, known_voices=self.store.known_voices())
+        self.tracker = SpeakerTracker(self.settings, known_voices=self.store.known_voices(),
+                                      me=self.settings.my_name)
         vad_cfg = sherpa_onnx.VadModelConfig(
             silero_vad=sherpa_onnx.SileroVadModelConfig(
                 model=str(models_dir() / VAD_MODEL), threshold=self.settings.vad_threshold,
@@ -101,12 +104,15 @@ class MeetingSession:
                 max_speech_duration=self.settings.max_segment_s),
             sample_rate=TARGET_SR, num_threads=1)
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
-        self.meeting_id = self.store.create_meeting(self.title, self.settings.audio_source, datetime.now())
+        self.meeting_id = self.store.create_meeting(self.title, self.settings.audio_source, datetime.now(),
+                                                    me=self.settings.my_name)
         if self.calendar:
             self.store.set_calendar(self.meeting_id, self.calendar)
         self.store.save()
         self.capture = AudioCapture(self.settings.audio_source, self.settings.mic_device,
                                     self.settings.speaker_device, on_error=self.on_status)
+        if self.settings.save_audio:
+            self.recorder = RecordingWriter(self.meeting_id, self.store.key, on_error=self.on_status)
         self._stop.clear()
         self._t0 = time.monotonic()
         self._threads = [threading.Thread(target=self._vad_loop, daemon=True, name="vad"),
@@ -124,6 +130,8 @@ class MeetingSession:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=120)
+        if self.recorder:
+            self.recorder.close()
         if self.meeting_id is not None:
             self._save_speakers()
             self.on_status("Grouping voices…")
@@ -153,6 +161,17 @@ class MeetingSession:
             self.tracker.rename(key, name)
             self._save_speakers()
             self.store.save()
+
+    def mark_me(self, key: int) -> None:
+        """The user says: this speaker is me."""
+        me = self.settings.my_name
+        for k, name in self.speaker_names().items():
+            if k != key and name == me:
+                self.merge_speakers(k, key)
+        self.tracker.me = me
+        self.tracker.known_voices = self.store.known_voices()
+        self.store.set_me(self.meeting_id, me)
+        self.rename_speaker(key, me)
 
     def merge_speakers(self, from_key: int, into_key: int) -> None:
         if self.tracker:
@@ -184,6 +203,8 @@ class MeetingSession:
                 if self._stop.is_set():
                     break
                 continue
+            if self.recorder:
+                self.recorder.write(chunk)
             buf = np.concatenate([buf, chunk])
             while len(buf) >= window:
                 self.vad.accept_waveform(buf[:window])

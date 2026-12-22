@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.5.0] - 2026-12-22
+
+### My voice
+- Teach the app your voice once: press the green line on the Live tab, type your name and talk for 20 seconds. From then
+  on your lines are marked **(me)** in every meeting, live and afterwards.
+- **This is me** on a speaker does the same from a meeting you already have.
+- Add the other ways people call you (for example `Ali, علي`), so tasks given to you by name are found.
+
+### Tasks
+- The minutes now start with **My tasks**: what you have to do, who asked for it, and the deadline.
+- Below that, **Tasks by person** shows who has to do what. Word, PDF and Excel have both lists too.
+- When you rename "Speaker 2" to Ahmed after the meeting, his name is corrected in the summary and tasks as well.
+
+### Recordings
+- The audio of every meeting is now saved, encrypted, only on this PC (about 60 MB an hour). You can turn it off in
+  Settings.
+- New **Recordings** tab: a list of your meetings with their audio. Listen, jump to any moment, reduce background noise
+  while listening, save the audio as a normal file, or delete it.
+- **Analyze** listens to the whole recording again, finds out how many people spoke and who said what, and writes a
+  separate summary with the tasks of each person. It can remove background noise first, for noisy recordings. Your live transcript and minutes in History are not changed.
+- The first Analyze downloads two small models (8 MB). After that it works offline.
+
+### Speakers
+- Fixed: after a meeting, one wrongly assigned line could give a person's name to somebody else.
+- In a recording of only a minute or two, a second person is no longer counted as the first one.
+- Deadlines such as "next Sunday" now get the right date.
+
 ## [0.4.2] - 2026-12-22
 
 ### Recording

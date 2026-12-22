@@ -138,3 +138,8 @@ def test_settings_migration(app_home):
     s.speaker_threshold = 0.5
     s.save()
     assert Settings.load().speaker_threshold == 0.5  # user's own choice is kept afterwards
+
+
+def test_second_person_is_found_in_a_very_short_recording():
+    embs = [noisy(VOICES[0] + 0.3 * VOICES[1], 0.3), noisy(VOICES[1], 0.3), noisy(VOICES[0], 0.3)]
+    assert regroup(embs, [8, 7, 5]) == [0, 1, 0]

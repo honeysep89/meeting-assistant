@@ -134,6 +134,51 @@ class VoicePlayer:
         self._player.__exit__(*exc)
 
 
+class RecordingPlayer:
+    """Plays a long recording on the Windows default output, with pause and jump.
+    ``read(start, count)`` returns float samples at 16 kHz, empty at the end."""
+
+    CHUNK = TARGET_SR // 2
+
+    def __init__(self, read, on_error=lambda msg: None):
+        self.read, self.on_error = read, on_error
+        self.position = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def playing(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
+    def play(self, start: int | None = None) -> None:
+        self.pause()
+        if start is not None:
+            self.position = max(0, start)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(self._stop,), daemon=True, name="player")
+        self._thread.start()
+
+    def pause(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+    def _run(self, stop: threading.Event) -> None:
+        try:
+            with VoicePlayer("", TARGET_SR) as out:
+                while not stop.is_set():
+                    audio = self.read(self.position, self.CHUNK)
+                    if not len(audio):
+                        out.finish(stop)
+                        break
+                    if out.play(audio, stop):
+                        self.position += len(audio)
+        except Exception as e:
+            log.exception("playback failed")
+            self.on_error(f"Could not play the recording: {e}")
+
+
 def list_devices() -> dict[str, list[str]]:
     try:
         import soundcard as sc

@@ -7,6 +7,7 @@ Full-text search uses SQLite FTS5, which handles Arabic, English and Urdu.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ import numpy as np
 
 from . import crypto
 from .config import app_home
+from .recording import recording_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meetings (
@@ -28,7 +30,9 @@ CREATE TABLE IF NOT EXISTS meetings (
     source TEXT,
     minutes_json TEXT,
     notes TEXT DEFAULT '',
-    calendar_json TEXT
+    calendar_json TEXT,
+    me TEXT DEFAULT '',
+    parent_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS speakers (
     meeting_id INTEGER NOT NULL,
@@ -87,6 +91,13 @@ class Meeting:
     speakers: dict[int, str]
     segments: list[Segment]
     calendar: dict | None = None   # Outlook meeting: subject, start, end, organizer, attendees…
+    me: str = ""                   # speaker name of the person who uses the app
+
+    def speaker(self, key: int | None) -> str:
+        return self.speakers.get(key, f"Speaker {key}")
+
+    def is_me(self, key: int | None) -> bool:
+        return bool(self.me) and self.speakers.get(key) == self.me
 
     @property
     def invitees(self) -> list[str]:
@@ -132,6 +143,10 @@ class Store:
             self.db.execute("ALTER TABLE speakers ADD COLUMN clip BLOB")
         if "calendar_json" not in cols("meetings"):
             self.db.execute("ALTER TABLE meetings ADD COLUMN calendar_json TEXT")
+        if "me" not in cols("meetings"):
+            self.db.execute("ALTER TABLE meetings ADD COLUMN me TEXT DEFAULT ''")
+        if "parent_id" not in cols("meetings"):     # set on the result of analysing a recording
+            self.db.execute("ALTER TABLE meetings ADD COLUMN parent_id INTEGER")
 
     # ------------------------------------------------------------ persistence
     def save(self) -> None:
@@ -150,12 +165,12 @@ class Store:
         self._dirty = True
 
     # ------------------------------------------------------------ meetings
-    def create_meeting(self, title: str, source: str, started: datetime | None = None) -> int:
+    def create_meeting(self, title: str, source: str, started: datetime | None = None, me: str = "") -> int:
         started = started or datetime.now()
         with self.lock:
             cur = self.db.execute(
-                "INSERT INTO meetings(title, started_at, source) VALUES (?,?,?)",
-                (title, started.isoformat(timespec="seconds"), source),
+                "INSERT INTO meetings(title, started_at, source, me) VALUES (?,?,?,?)",
+                (title, started.isoformat(timespec="seconds"), source, me),
             )
             self._touch()
             return cur.lastrowid
@@ -166,6 +181,41 @@ class Store:
                             (datetime.now().isoformat(timespec="seconds"), meeting_id))
             self._touch()
         self.save()
+
+    def set_me(self, meeting_id: int, name: str) -> None:
+        with self.lock:
+            self.db.execute("UPDATE meetings SET me=? WHERE id=?", (name, meeting_id))
+            self._touch()
+
+    # ------------------------------------------------------------ analysed recordings
+    def analysis_of(self, meeting_id: int) -> int | None:
+        """The result of analysing this meeting's recording. It is stored like a meeting of its own,
+        so the live transcript and minutes stay as they were."""
+        with self.lock:
+            r = self.db.execute("SELECT id FROM meetings WHERE parent_id=?", (meeting_id,)).fetchone()
+        return r[0] if r else None
+
+    def save_analysis(self, meeting_id: int, segments: list[Segment], speakers: dict[int, str], me: str,
+                      clips: dict[int, np.ndarray] | None = None) -> int:
+        """Replaces an earlier analysis of the same recording. Returns the id of the new one."""
+        from .speakers import _norm
+        with self.lock:
+            old = self.analysis_of(meeting_id)
+            if old:
+                self._delete_rows(old)
+            new = self.db.execute(
+                "INSERT INTO meetings(title, started_at, ended_at, source, notes, calendar_json, me, parent_id) "
+                "SELECT title, started_at, ended_at, source, notes, calendar_json, ?, id FROM meetings WHERE id=?",
+                (me, meeting_id)).lastrowid
+            for s in segments:
+                self.add_segment(new, s)
+            for key, name in speakers.items():
+                mine = [s for s in segments if s.speaker_key == key and s.embedding is not None]
+                emb = _norm(np.sum([s.embedding * min(s.end - s.start, 10.0) for s in mine], axis=0)) if mine else None
+                self.set_speaker(new, key, name, emb, (clips or {}).get(key))
+            self._touch()
+        self.save()
+        return new
 
     def rename_meeting(self, meeting_id: int, title: str) -> None:
         with self.lock:
@@ -198,13 +248,30 @@ class Store:
             self._touch()
 
     def delete_meeting(self, meeting_id: int) -> None:
+        """Removes the meeting with its analysis and its recording."""
+        recording_path(meeting_id).unlink(missing_ok=True)
         with self.lock:
-            for t in ("segments", "speakers"):
-                self.db.execute(f"DELETE FROM {t} WHERE meeting_id=?", (meeting_id,))
-            self.db.execute("DELETE FROM search WHERE meeting_id=?", (meeting_id,))
-            self.db.execute("DELETE FROM meetings WHERE id=?", (meeting_id,))
-            self._touch()
+            analysis = self.analysis_of(meeting_id)
+            for i in (meeting_id, analysis):
+                if i is not None:
+                    self._delete_rows(i)
         self.save()
+
+    def delete_recording(self, meeting_id: int) -> None:
+        """Removes the sound and its analysis; the meeting itself stays."""
+        recording_path(meeting_id).unlink(missing_ok=True)
+        with self.lock:
+            analysis = self.analysis_of(meeting_id)
+            if analysis:
+                self._delete_rows(analysis)
+        self.save()
+
+    def _delete_rows(self, meeting_id: int) -> None:
+        for t in ("segments", "speakers"):
+            self.db.execute(f"DELETE FROM {t} WHERE meeting_id=?", (meeting_id,))
+        self.db.execute("DELETE FROM search WHERE meeting_id=?", (meeting_id,))
+        self.db.execute("DELETE FROM meetings WHERE id=?", (meeting_id,))
+        self._touch()
 
     def list_meetings(self) -> list[dict]:
         with self.lock:
@@ -213,7 +280,7 @@ class Store:
                           (SELECT COUNT(*) FROM segments s WHERE s.meeting_id=m.id),
                           (SELECT COUNT(DISTINCT speaker_key) FROM segments s WHERE s.meeting_id=m.id),
                           m.minutes_json IS NOT NULL
-                   FROM meetings m ORDER BY m.started_at DESC"""
+                   FROM meetings m WHERE m.parent_id IS NULL ORDER BY m.started_at DESC"""
             ).fetchall()
         return [dict(id=r[0], title=r[1], started_at=r[2], ended_at=r[3], segments=r[4],
                      speakers=r[5], has_minutes=bool(r[6])) for r in rows]
@@ -221,7 +288,7 @@ class Store:
     def get_meeting(self, meeting_id: int) -> Meeting | None:
         with self.lock:
             r = self.db.execute(
-                "SELECT id,title,started_at,ended_at,source,minutes_json,notes,calendar_json FROM meetings WHERE id=?",
+                "SELECT id,title,started_at,ended_at,source,minutes_json,notes,calendar_json,me FROM meetings WHERE id=?",
                 (meeting_id,)).fetchone()
             if not r:
                 return None
@@ -234,7 +301,8 @@ class Store:
                         "WHERE meeting_id=? ORDER BY idx", (meeting_id,))]
         return Meeting(id=r[0], title=r[1], started_at=r[2], ended_at=r[3], source=r[4] or "",
                        minutes=json.loads(r[5]) if r[5] else None, notes=r[6] or "",
-                       speakers=speakers, segments=segs, calendar=json.loads(r[7]) if r[7] else None)
+                       speakers=speakers, segments=segs, calendar=json.loads(r[7]) if r[7] else None,
+                       me=r[8] or "")
 
     # ------------------------------------------------------------ segments
     def add_segment(self, meeting_id: int, seg: Segment) -> int:
@@ -286,8 +354,9 @@ class Store:
 
     def regroup_speakers(self, meeting_id: int, n_speakers: int = 0, threshold: float = 0.30) -> int:
         """Re-assign every line of a meeting to speakers using the whole meeting at once.
-        Keeps names you gave and voice clips. Returns the number of speakers."""
-        from .speakers import _norm, name_groups, regroup
+        Keeps names you gave and voice clips, and recognises remembered voices.
+        Returns the number of speakers."""
+        from .speakers import _norm, name_groups, recognise, regroup
 
         with self.lock:
             rows = self.db.execute("SELECT id, speaker_key, start, end, embedding FROM segments "
@@ -303,6 +372,8 @@ class Store:
                 return len(set(old_keys))
             labels = regroup(embs, durs, n_speakers, threshold)
             names = name_groups(labels, old_keys, {k: v[0] for k, v in old.items()}, durs)
+            me = (self.db.execute("SELECT me FROM meetings WHERE id=?", (meeting_id,)).fetchone() or [""])[0] or ""
+            labels, names = recognise(labels, embs, durs, names, self.known_voices(), me)
             for (seg_id, *_), lab in zip(rows, labels):
                 self.db.execute("UPDATE segments SET speaker_key=? WHERE id=?", (lab + 1, seg_id))
             self.db.execute("DELETE FROM speakers WHERE meeting_id=?", (meeting_id,))
@@ -321,8 +392,46 @@ class Store:
         self.save()
         return len(set(labels))
 
+    def rename_speaker(self, meeting_id: int, key: int, name: str) -> None:
+        """Also corrects the name in the minutes, so tasks given to "Speaker 2" become Ahmed's."""
+        with self.lock:
+            m = self.get_meeting(meeting_id)
+            self.set_speaker(meeting_id, key, name)
+            self._rename_in_minutes(m, m.speaker(key), name)
+
+    def _rename_in_minutes(self, m: Meeting, old: str, new: str) -> None:
+        from .minutes import EVERYONE
+        if not m.minutes or not old or old == new:
+            return
+        word = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)")
+
+        def fix(v):
+            if isinstance(v, str):
+                return word.sub(lambda _: new, v)
+            if isinstance(v, list):
+                return [fix(x) for x in v]
+            return {k: fix(x) for k, x in v.items()} if isinstance(v, dict) else v
+        minutes = fix(m.minutes)
+        me = self.db.execute("SELECT me FROM meetings WHERE id=?", (m.id,)).fetchone()[0] or ""
+        minutes["me"] = me
+        for a in minutes.get("action_items") or []:
+            owners = [o.strip() for o in a.get("owner", "").split(",")]
+            a["mine"] = bool(me) and any(o == me or o.casefold() in EVERYONE for o in owners)
+        self.set_minutes(m.id, minutes)
+
+    def mark_me(self, meeting_id: int, key: int, name: str) -> None:
+        """This speaker is the person who uses the app. Another speaker with that name was them too."""
+        with self.lock:
+            for other, n in self.get_meeting(meeting_id).speakers.items():
+                if other != key and n == name:
+                    self.merge_speakers(meeting_id, other, key)
+            self.set_me(meeting_id, name)
+            self.rename_speaker(meeting_id, key, name)
+
     def merge_speakers(self, meeting_id: int, from_key: int, into_key: int) -> None:
         with self.lock:
+            m = self.get_meeting(meeting_id)
+            self._rename_in_minutes(m, m.speaker(from_key), m.speaker(into_key))
             self.db.execute("UPDATE segments SET speaker_key=? WHERE meeting_id=? AND speaker_key=?",
                             (into_key, meeting_id, from_key))
             self.db.execute("UPDATE speakers SET clip=(SELECT clip FROM speakers WHERE meeting_id=? AND speaker_key=?)"
@@ -353,6 +462,20 @@ class Store:
             self._touch()
         self.save()
 
+    def rename_voice(self, old: str, new: str) -> None:
+        with self.lock:
+            if old != new and self.db.execute("SELECT 1 FROM voices WHERE name=?", (old,)).fetchone():
+                self.db.execute("DELETE FROM voices WHERE name=?", (new,))
+                self.db.execute("UPDATE voices SET name=? WHERE name=?", (new, old))
+                self._touch()
+        self.save()
+
+    def replace_voice(self, name: str, embedding: np.ndarray) -> None:
+        """A new recording of a voice; what was learned before is dropped."""
+        with self.lock:
+            self.db.execute("DELETE FROM voices WHERE name=?", (name,))
+        self.remember_voice(name, embedding)
+
     def forget_voice(self, name: str) -> None:
         with self.lock:
             self.db.execute("DELETE FROM voices WHERE name=?", (name,))
@@ -373,17 +496,17 @@ class Store:
                     """SELECT s.meeting_id, m.title, m.started_at, s.segment_id,
                               snippet(search, 0, '[', ']', ' … ', 16)
                        FROM search s JOIN meetings m ON m.id = s.meeting_id
-                       WHERE search MATCH ? ORDER BY m.started_at DESC, rank LIMIT ?""",
+                       WHERE search MATCH ? AND m.parent_id IS NULL ORDER BY m.started_at DESC, rank LIMIT ?""",
                     (fts, limit)).fetchall()
             except sqlite3.OperationalError:
                 like = f"%{query}%"
                 rows = self.db.execute(
                     """SELECT s.meeting_id, m.title, m.started_at, s.segment_id, substr(s.body, 1, 160)
                        FROM search s JOIN meetings m ON m.id = s.meeting_id
-                       WHERE s.body LIKE ? ORDER BY m.started_at DESC LIMIT ?""", (like, limit)).fetchall()
+                       WHERE s.body LIKE ? AND m.parent_id IS NULL ORDER BY m.started_at DESC LIMIT ?""", (like, limit)).fetchall()
             # meeting titles too
             title_rows = self.db.execute(
-                "SELECT id, title, started_at FROM meetings WHERE title LIKE ?", (f"%{query}%",)).fetchall()
+                "SELECT id, title, started_at FROM meetings WHERE parent_id IS NULL AND title LIKE ?", (f"%{query}%",)).fetchall()
         hits = [dict(meeting_id=r[0], title=r[1], started_at=r[2], segment_id=r[3], snippet=r[4]) for r in rows]
         seen = {h["meeting_id"] for h in hits}
         hits += [dict(meeting_id=r[0], title=r[1], started_at=r[2], segment_id=None, snippet="(title)")
