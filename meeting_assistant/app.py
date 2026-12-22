@@ -24,6 +24,7 @@ from .export import export_docx, export_pdf, export_xlsx, safe_filename
 from .minutes import MinutesWriter, OllamaError
 from .pipeline import MeetingSession, Models
 from .storage import Segment, Store
+from .ui.conversation_tab import ConversationTab
 from .ui.widgets import SubtitleOverlay, minutes_html, segment_html, speaker_color, transcript_html
 from .vocab import save_user_vocabulary, user_vocabulary
 from . import outlook, updater
@@ -72,11 +73,19 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
-        self.tabs.addTab(self._build_live(), "Live meeting")
-        self.tabs.addTab(self._build_history(), "History")
-        self.tabs.addTab(self._build_settings(), "Settings")
+        self.live_tab = self._build_live()
+        self.conversation = ConversationTab(self.settings, self.models, self.store,
+                                            meeting_running=lambda: self.session is not None)
+        self.history_tab = self._build_history()
+        self.settings_tab = self._build_settings()
+        self.tabs.addTab(self.live_tab, "Live meeting")
+        self.tabs.addTab(self.conversation, "Conversation")
+        self.tabs.addTab(self.history_tab, "History")
+        self.tabs.addTab(self.settings_tab, "Settings")
         self.tabs.currentChanged.connect(self._tab_changed)
         self.statusBar().showMessage("Ready")
+        self.conversation.status.connect(self.statusBar().showMessage)
+        self.conversation.active_changed.connect(lambda on: self.start_btn.setEnabled(not on))
 
         b = self.bridge
         b.segment.connect(self.on_segment)
@@ -103,10 +112,13 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(800, self._after_start)
 
     def _tab_changed(self, i: int) -> None:
-        if i == 1:
+        page = self.tabs.widget(i)
+        if page is self.history_tab:
             self.refresh_history()
-        elif i == 2:
+        elif page is self.settings_tab:
             self.refresh_devices()
+        elif page is self.conversation:
+            self.conversation.refresh_devices()
 
     def _after_start(self) -> None:
         res = updater.pop_update_result()
@@ -276,9 +288,10 @@ class MainWindow(QMainWindow):
         if self.segment_count:
             self.generate_minutes(meeting_id)
         self.show_meeting(meeting_id)
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentWidget(self.history_tab)
 
     def tick(self) -> None:
+        self.conversation.tick()
         if self.session and self.session.capture:
             self.level.setValue(min(100, int(self.session.level * 400)))
             s = int(time.monotonic() - self.t_start)
@@ -530,8 +543,8 @@ class MainWindow(QMainWindow):
     def generate_minutes(self, meeting_id: int | None) -> None:
         if meeting_id is None:
             return
-        if self.session:
-            QMessageBox.information(self, APP_NAME, "Stop the live meeting first.")
+        if self.session or self.conversation.session:
+            QMessageBox.information(self, APP_NAME, "Stop the live meeting or conversation first.")
             return
         self.models.release()  # free GPU memory for the language model
         self.btn_minutes.setEnabled(False)
@@ -815,7 +828,8 @@ class MainWindow(QMainWindow):
                 if k.strip() and v.strip():
                     corr[k.strip()] = v.strip()
         save_user_vocabulary(terms, corr)
-        self.models.release()  # reload with new settings next meeting
+        if not self.conversation.session:
+            self.models.release()  # reload with new settings next meeting
         if self.overlay:
             self.overlay.deleteLater()
             self.overlay = None
@@ -896,8 +910,8 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.information(self, APP_NAME, f"{why}\n\nDownload it yourself from:\n{info.page_url}")
             return
-        if self.session:
-            QMessageBox.information(self, APP_NAME, "Stop the live meeting first, then install the update.")
+        if self.session or self.conversation.session:
+            QMessageBox.information(self, APP_NAME, "Stop the live meeting or conversation first, then install the update.")
             return
         from PySide6.QtWidgets import QProgressDialog
         self._update_cancel = False
@@ -951,6 +965,8 @@ class MainWindow(QMainWindow):
                 return
             self.store.set_notes(self.session.meeting_id, self.notes_edit.toPlainText())
             self.session.stop()
+        if self.conversation.session:
+            self.conversation.session.stop()
         if self.overlay:
             self.overlay.close()
         self.store.save()

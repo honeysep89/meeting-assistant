@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+
+### Conversation: two-way voice translation
+- New **Conversation** tab for talking face to face with an Arabic speaker. Speak Urdu or English and the other person
+  hears Arabic. They speak Arabic and you hear English or Urdu (your choice, and you can change it while talking).
+- The app detects who is talking from the language. In a noisy place you can fix it with **Me** or **Other person**.
+- Both people see the conversation as large text, each in their own language.
+- You can send your translation to one device (for example your headset) and the Arabic to another (a loudspeaker).
+- The microphone is paused while a translation plays, so the app does not translate its own voice. Turn this off if you
+  both use headphones or a speakerphone with echo cancellation. **Stop voice** (or Esc) cuts a translation short.
+- Conversations are kept in History as text, like meetings. You can turn that off.
+- The first time you press Start, the app downloads the voices (about 200 MB). After that it works offline.
+- Urdu is no longer lost when the speech model mistakes it for Hindi.
+
 ## [0.3.0] - 2026-12-21
 
 ### Outlook calendar

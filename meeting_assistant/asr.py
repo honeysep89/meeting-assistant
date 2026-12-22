@@ -74,19 +74,20 @@ class Transcriber:
         segs, _ = self.model.transcribe(np.zeros(16000, np.float32), language="en", without_timestamps=True)
         list(segs)
 
-    def _pick_language(self, audio: np.ndarray) -> tuple[str, float]:
-        allowed = self.settings.spoken_languages or ["ar", "en"]
+    def _pick_language(self, audio: np.ndarray, languages: list[str] | None = None) -> tuple[str, float]:
+        allowed = languages or self.settings.spoken_languages or ["ar", "en"]
         if len(allowed) == 1:
             return allowed[0], 1.0
         _, _, all_probs = self.model.detect_language(audio)
-        probs = dict(all_probs)
+        probs = merge_lookalikes(dict(all_probs), allowed)
         best = max(allowed, key=lambda l: probs.get(l, 0.0))
         return best, probs.get(best, 0.0)
 
-    def transcribe(self, audio: np.ndarray) -> AsrResult | None:
+    def transcribe(self, audio: np.ndarray, languages: list[str] | None = None) -> AsrResult | None:
+        """``languages`` limits the choice for this utterance (default: the languages in Settings)."""
         if len(audio) < 16000 * 0.3:
             return None
-        lang, prob = self._pick_language(audio)
+        lang, prob = self._pick_language(audio, languages)
         segments, _ = self.model.transcribe(
             audio, language=lang, task="transcribe", beam_size=self.settings.beam_size,
             vad_filter=False, condition_on_previous_text=False, without_timestamps=True,
@@ -103,6 +104,14 @@ class Transcriber:
             return None
         text = apply_corrections(text, self.corrections)
         return AsrResult(text=text, lang=lang, lang_prob=prob)
+
+
+def merge_lookalikes(probs: dict[str, float], allowed: list[str]) -> dict[str, float]:
+    """Spoken Urdu and Hindi sound alike, so Whisper often splits Urdu between them (and Punjabi
+    or Sindhi). When Urdu is expected and those are not, their probability counts as Urdu."""
+    if "ur" in allowed:
+        probs["ur"] = probs.get("ur", 0.0) + sum(probs.get(l, 0.0) for l in ("hi", "pa", "sd") if l not in allowed)
+    return probs
 
 
 def clean_text(text: str) -> str:

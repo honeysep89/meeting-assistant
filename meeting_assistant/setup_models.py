@@ -15,6 +15,7 @@ from pathlib import Path
 from .config import Settings, models_dir
 from .speakers import EMBED_MODEL
 from .pipeline import VAD_MODEL
+from .voice import download_voices
 
 GITHUB = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 FILES = {
@@ -51,22 +52,22 @@ def main() -> int:
     md = models_dir()
     print(f"Models folder: {md}\n")
 
-    print("[1/4] Voice activity + speaker fingerprint models")
+    print("[1/5] Voice activity + speaker fingerprint models")
     for name, url in FILES.items():
         _download(url, md / name)
 
-    print(f"[2/4] Whisper speech recognition ({s.whisper_model}) – about 1.5–3 GB")
+    print(f"[2/5] Whisper speech recognition ({s.whisper_model}) – about 1.5–3 GB")
     from faster_whisper import download_model
     wdir = md / f"whisper-{s.whisper_model}"
     download_model(s.whisper_model, output_dir=str(wdir))
     print("  ✓ done")
 
-    print("[3/4] NLLB-200 translation (Arabic/English/Urdu) – about 1.4 GB")
+    print("[3/5] NLLB-200 translation (Arabic/English/Urdu) – about 1.4 GB")
     from huggingface_hub import snapshot_download
     snapshot_download(NLLB_REPO, local_dir=str(md / s.translation_model))
     print("  ✓ done")
 
-    print(f"[4/4] Local AI model for meeting minutes ({s.llm_model}) via Ollama")
+    print(f"[4/5] Local AI model for meeting minutes ({s.llm_model}) via Ollama")
     if a.skip_llm:
         print("  skipped")
     elif shutil.which("ollama"):
@@ -74,6 +75,9 @@ def main() -> int:
     else:
         print("  Ollama is not installed. Install it free from https://ollama.com/download ,\n"
               f"  then run:  ollama pull {s.llm_model}")
+    print("[5/5] Voices for spoken translation (Arabic, English, Urdu) – about 200 MB")
+    download_voices(lambda m: print(f"  {m}"))
+    print("  ✓ done")
     print("\nSetup complete. The app now runs offline.")
     return 0
 

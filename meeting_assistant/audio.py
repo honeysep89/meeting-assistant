@@ -66,6 +66,58 @@ def play_clip(clip: np.ndarray, samplerate: int = TARGET_SR, on_error=None) -> N
     threading.Thread(target=run, daemon=True, name="playback").start()
 
 
+class VoicePlayer:
+    """Plays speech on one output device; can be cut off at any moment.
+    Open and use it on the same thread.
+
+    Works around two habits of soundcard on Windows: a write shorter than the free buffer space is
+    followed by leftover sound, and closing drops whatever has not been heard yet.
+    """
+
+    def __init__(self, device: str, samplerate: int):
+        self.device, self.samplerate = device, samplerate
+        self._cap: int | None = None
+
+    def __enter__(self) -> "VoicePlayer":
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+        import soundcard as sc
+        speaker = sc.get_speaker(self.device) if self.device else sc.default_speaker()
+        self._player = speaker.player(samplerate=self.samplerate, channels=1, blocksize=2048)
+        self._out = self._player.__enter__()
+        self._free = getattr(self._out, "_render_available_frames", None)   # Windows backend only
+        if self._free:
+            self._out._render_available_frames = lambda: min(self._free(), self._cap)
+        return self
+
+    def play(self, samples: np.ndarray, cancel: threading.Event) -> bool:
+        """Blocks until everything is handed to the sound card. False if it was cut off."""
+        samples = np.clip(samples, -1.0, 1.0).astype(np.float32)
+        block, i = int(self.samplerate * BLOCK_S), 0
+        while i < len(samples):
+            if cancel.is_set():
+                return False
+            n = min(block, len(samples) - i)
+            if self._free:
+                n = min(n, self._free())
+                if n <= 0:
+                    time.sleep(0.005)
+                    continue
+                self._cap = n
+            self._out.play(samples[i:i + n])
+            i += n
+        return True
+
+    def finish(self, cancel: threading.Event) -> None:
+        """Wait until the last word has been heard."""
+        frames = int(getattr(self._out, "buffersize", 0) or self.samplerate * 0.2)
+        self.play(np.zeros(frames, np.float32), cancel)
+
+    def __exit__(self, *exc) -> None:
+        self._player.__exit__(*exc)
+
+
 def list_devices() -> dict[str, list[str]]:
     try:
         import soundcard as sc

@@ -50,6 +50,26 @@ def test_real_meeting(real_models, monkeypatch):
     assert got[0].speaker_key != got[1].speaker_key
 
 
+def test_real_voices_are_understood(real_models):
+    """Each voice says a sentence and Whisper must hear the same language and key words."""
+    from scipy.signal import resample_poly
+
+    from meeting_assistant.voice import VoiceEngine, missing_voices
+    if missing_voices():
+        pytest.skip("voices not downloaded")
+    m = Models()
+    m.load(Settings(whisper_model="large-v3-turbo", device="cpu", beam_size=1))
+    v = VoiceEngine()
+    for lang, text, word in (("ar", "سأرسل لك التقرير غداً صباحاً إن شاء الله.", "التقرير"),
+                             ("ur", "میں کل صبح آپ کو رپورٹ بھیج دوں گا۔", "رپورٹ"),
+                             ("en", "I will send you the report tomorrow morning.", "report")):
+        sp = v.synthesize(text, lang)
+        g = np.gcd(sp.samplerate, 16000)
+        heard = m.asr.transcribe(resample_poly(sp.samples, 16000 // g, sp.samplerate // g).astype(np.float32),
+                                 languages=["ar", "en", "ur"])
+        assert heard.lang == lang and word in heard.text
+
+
 def test_real_translation_saudi_arabic(real_models):
     from meeting_assistant.translate import Translator
     t = Translator(Settings(device="cpu"))
