@@ -782,7 +782,7 @@ class MainWindow(QMainWindow):
         self.s_outlook = QCheckBox("Use my Outlook calendar (classic Outlook) for titles and invitees")
         self.s_outlook.setChecked(s.use_outlook)
         f.addRow("", self.s_outlook)
-        self.s_autocheck = QCheckBox("Check for updates once a day when online")
+        self.s_autocheck = QCheckBox("Check for updates when the app opens (if online)")
         self.s_autocheck.setChecked(s.check_updates)
         f.addRow("", self.s_autocheck)
         btn = QPushButton("Check for updates now")
@@ -816,7 +816,7 @@ class MainWindow(QMainWindow):
         s.llm_model = self.s_llm.currentText().strip()
         s.minutes_language = self.s_min_lang.currentData()
         s.ollama_url = self.s_ollama.text().strip().rstrip("/")
-        s.update_repo = self.s_repo.text().strip().strip("/")
+        s.update_repo = self.s_repo.text().strip().strip("/") or Settings.update_repo
         s.check_updates = self.s_autocheck.isChecked()
         s.use_outlook = self.s_outlook.isChecked()
         s.save()
@@ -861,11 +861,8 @@ class MainWindow(QMainWindow):
                                         "(Settings → Updates), e.g. yourname/meeting-assistant.")
             return
         if not user_asked:
-            today = time.strftime("%Y-%m-%d")
-            if not s.check_updates or s.last_update_check == today:
+            if not s.check_updates:     # one small request each time the app opens
                 return
-            s.last_update_check = today
-            s.save()
         b = self.bridge
 
         def run():

@@ -140,3 +140,14 @@ def test_rejects_bad_repo_and_unsafe_zip(tmp_path):
         zf.writestr("../evil.txt", "x")
     with pytest.raises(updater.UpdateError, match="unsafe"):
         updater.stage(bad, "9.9.9")
+
+
+def test_blank_saved_repository_is_repaired(app_home):
+    import json
+
+    from meeting_assistant.config import Settings
+    app_home.mkdir(parents=True, exist_ok=True)
+    Settings.path().write_text(json.dumps({"update_repo": "", "settings_version": 2}), encoding="utf-8")
+    assert Settings.load().update_repo == "honeysep89/meeting-assistant"
+    Settings.path().write_text(json.dumps({"update_repo": "me/fork", "settings_version": 2}), encoding="utf-8")
+    assert Settings.load().update_repo == "me/fork"

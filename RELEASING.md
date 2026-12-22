@@ -27,7 +27,7 @@ notes and two files: `MeetingAssistant-<version>.zip` and `MeetingAssistant-<ver
 3. GitHub Actions sees a version that has no release yet, runs the tests, builds the zip and
    checksum with `tools/make_release.py`, and publishes release `v0.3.0` with the changelog
    section as notes. Pushes that keep the same version publish nothing.
-4. Every installed app finds it on its next daily check, or when you press **Check for updates now**.
+4. Every installed app finds it the next time it opens, or when you press **Check for updates now**.
 
 Optional: put an `update.json` file with `{"download_models": true}` in the repository when a
 version needs new model files. The installer then runs the model download after updating.

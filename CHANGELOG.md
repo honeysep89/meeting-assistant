@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-22
+
+### Updates
+- Fixed: if the update address in Settings was empty, the app never found new versions. It now fills in the right
+  address by itself.
+- The app looks for a new version every time it opens, instead of once a day, so a release is offered the same day.
+
 ## [0.4.0] - 2026-12-22
 
 ### Conversation: two-way voice translation

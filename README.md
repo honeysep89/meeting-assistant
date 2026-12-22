@@ -68,8 +68,8 @@ vocabulary: extra terms, plus corrections such as `فورتي جيت = FortiGate
 ## Updates
 
 Settings → Updates: enter the GitHub repository that publishes the releases (for example
-`yourname/meeting-assistant`) and press **Check for updates now**. With "check once a day"
-on, the app looks for a new version at start-up when you are online and asks before installing.
+`yourname/meeting-assistant`) and press **Check for updates now**. With "check when the
+app opens" on, the app looks for a new version at start-up when you are online and asks before installing.
 Installing downloads the new version, checks its SHA-256 checksum, closes the app, replaces the
 program files (keeping a backup), updates Python packages if needed and opens the app again.
 Meetings, settings, voices and AI models are never touched. If something fails, the previous
