@@ -76,6 +76,7 @@ class ConversationSession:
         self._last_end = 0
         self._threads: list[threading.Thread] = []
         self._idx = 0
+        self._voice_problem = ""
         self._heard = self._handled = 0        # sentences; each counter has one writing thread
 
     # ------------------------------------------------------------------ control
@@ -130,6 +131,10 @@ class ConversationSession:
     @property
     def level(self) -> float:
         return self.capture.level if self.capture else 0.0
+
+    @property
+    def problem(self) -> str:
+        return "\n".join(p for p in (self.capture.problem if self.capture else "", self._voice_problem) if p)
 
     def _report_state(self) -> None:
         if self._playing.is_set():
@@ -241,9 +246,11 @@ class ConversationSession:
                 continue
             try:
                 self._speak(turn)
+                self._voice_problem = ""
             except Exception as e:
                 log.exception("speaking failed")
-                self.on_status(f"Could not play the translation: {e}")
+                self._voice_problem = f"The translation could not be spoken: {e}"
+                self.on_status(self._voice_problem)
             finally:
                 if self._playing.is_set():
                     self._mute_until = time.monotonic() + ECHO_TAIL_S

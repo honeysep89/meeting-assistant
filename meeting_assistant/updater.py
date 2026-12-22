@@ -8,7 +8,7 @@ How it works:
 3. ``stage()`` unpacks it into %LOCALAPPDATA%\\MeetingAssistant\\updates\\<version>.
 4. ``launch_installer()`` starts ``tools/apply_update.py`` from the new version and the app
    closes. The installer waits for the app to exit, backs up the current program files,
-   copies the new ones, updates Python packages if requirements.txt changed, and starts
+   copies the new ones, installs missing Python packages, and starts
    the app again. If anything fails it restores the backup.
 
 Your meetings, settings, voices and AI models live in %LOCALAPPDATA%\\MeetingAssistant

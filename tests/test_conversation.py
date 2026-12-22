@@ -225,7 +225,7 @@ def test_voice_player_writes_exact_blocks(monkeypatch):
     ctx = types.SimpleNamespace(__enter__=lambda: out, __exit__=lambda *a: None)
     spk = types.SimpleNamespace(player=lambda **k: ctx)
     monkeypatch.setitem(sys.modules, "soundcard", types.SimpleNamespace(
-        get_speaker=lambda n: spk, default_speaker=lambda: spk))
+        all_speakers=lambda: [], default_speaker=lambda: spk))
     x = np.linspace(-1, 1, 4567, dtype=np.float32)
     with VoicePlayer("", 16000) as p:
         assert p.play(x, threading.Event())
@@ -248,6 +248,11 @@ def test_numbers_are_written_as_words():
     assert voice.speakable("10.0.0.1 و 10:30", "ar") == "10.0.0.1 و 10:30"
     assert voice.speakable("10 بجے، 250 روپے", "ur") == "دس بجے، 250 روپے"
     assert voice.speakable("at 10", "en") == "at 10"
+
+
+def test_arabic_voice_works_without_num2words(monkeypatch):
+    monkeypatch.setitem(sys.modules, "num2words", None)     # makes the import fail
+    assert voice.speakable("الساعة 10", "ar") == "الساعة 10"
 
 
 def test_spoken_chunks():

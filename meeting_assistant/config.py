@@ -84,7 +84,6 @@ class Settings:
     # Updates
     update_repo: str = "honeysep89/meeting-assistant"  # GitHub repository that publishes releases
     check_updates: bool = True
-    last_update_check: str = ""
     skipped_version: str = ""
     settings_version: int = 2
 
@@ -107,6 +106,8 @@ class Settings:
                     if data.get("speaker_threshold", 0.55) >= 0.5:
                         s.speaker_threshold = cls.speaker_threshold
                     s.settings_version = 2
+                if not str(s.update_repo or "").strip():
+                    s.update_repo = cls.update_repo  # the first 0.2.0 saved a blank here: updates never came
             except (OSError, ValueError):
                 pass
         return s

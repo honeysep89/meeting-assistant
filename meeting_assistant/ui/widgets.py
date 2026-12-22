@@ -78,6 +78,21 @@ def transcript_html(m: Meeting, highlight_segment: int | None = None) -> str:
     return "".join(parts)
 
 
+class ProblemBanner(QLabel):
+    """A warning that stays on screen for as long as the problem lasts."""
+
+    def __init__(self):
+        super().__init__(wordWrap=True, visible=False)
+        self.setTextFormat(Qt.PlainText)
+        self.setStyleSheet("background:#FFF3E0;color:#B23C00;border:1px solid #E65100;padding:8px;"
+                           "font-size:15px;font-weight:bold;")
+
+    def show_problem(self, text: str) -> None:
+        if text != self.text():
+            self.setText(text)
+            self.setVisible(bool(text))
+
+
 class SubtitleOverlay(QWidget):
     """Always-on-top, semi-transparent caption bar. Drag to move, corner to resize."""
 

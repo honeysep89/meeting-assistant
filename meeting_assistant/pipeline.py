@@ -140,6 +140,10 @@ class MeetingSession:
     def level(self) -> float:
         return self.capture.level if self.capture else 0.0
 
+    @property
+    def problem(self) -> str:
+        return self.capture.problem if self.capture else ""
+
     # ------------------------------------------------------------------ speakers
     def speaker_names(self) -> dict[int, str]:
         return {k: c.name for k, c in self.tracker.clusters.items()} if self.tracker else {}

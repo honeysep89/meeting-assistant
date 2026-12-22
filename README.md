@@ -61,15 +61,16 @@ remember a speaker, or **Re-group all speakers** with a number of people. The Ex
 Summary, Action items (with a Status column), Decisions and Transcript sheets.
 
 **Settings tab**: press **↻ Refresh devices** after connecting a Bluetooth headset (the
-lists also refresh each time you open Settings). Model choices, languages, subtitle language and size, audio devices,
+lists also refresh each time you open Settings). If the chosen device is not connected when a meeting
+starts, the app uses the Windows default one and shows an orange warning. Model choices, languages, subtitle language and size, audio devices,
 speaker sensitivity, minutes language (English, Arabic or Urdu), and your own technical
 vocabulary: extra terms, plus corrections such as `فورتي جيت = FortiGate`.
 
 ## Updates
 
 Settings → Updates: enter the GitHub repository that publishes the releases (for example
-`yourname/meeting-assistant`) and press **Check for updates now**. With "check once a day"
-on, the app looks for a new version at start-up when you are online and asks before installing.
+`yourname/meeting-assistant`) and press **Check for updates now**. With "check when the
+app opens" on, the app looks for a new version at start-up when you are online and asks before installing.
 Installing downloads the new version, checks its SHA-256 checksum, closes the app, replaces the
 program files (keeping a backup), updates Python packages if needed and opens the app again.
 Meetings, settings, voices and AI models are never touched. If something fails, the previous
