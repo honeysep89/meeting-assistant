@@ -1,0 +1,22 @@
+# Checks the parts that only exist on Windows: sound devices and following Microsoft Teams.
+name: windows
+on:
+  pull_request:
+  push:
+    branches: ["claude/**"]
+    paths: ["meeting_assistant/audio.py", "meeting_assistant/teams*.py", "tests/windows/**", ".github/workflows/windows.yml"]
+permissions:
+  contents: read
+jobs:
+  teams:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: LABSN/sound-ci-helpers@v1     # a virtual sound card
+      - run: pip install numpy soundcard comtypes pytest
+      - run: python -m pytest -q tests/test_teams.py tests/test_audio.py
+      - run: python -m tests.windows.check_teams

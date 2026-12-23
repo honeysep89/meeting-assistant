@@ -50,7 +50,7 @@ class Settings:
     translate_to: list[str] = field(default_factory=lambda: ["en", "ur"])
     translation_model: str = "nllb-200-distilled-1.3B-ct2-int8"
     # Audio
-    audio_source: str = "both"              # mic | system | both
+    audio_source: str = "both"              # mic | teams | system | both
     mic_device: str = ""                    # empty = Windows default
     speaker_device: str = ""                # empty = Windows default output (loopback)
     vad_threshold: float = 0.5

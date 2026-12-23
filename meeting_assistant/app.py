@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 
 SOURCES = [
     ("Physical meeting (microphone)", "mic"),
+    ("Microsoft Teams only (follows the Teams mute button)", "teams"),
     ("Teams / Zoom (computer audio + my microphone)", "both"),
     ("Teams / Zoom (computer audio only)", "system"),
 ]
@@ -247,6 +248,9 @@ class MainWindow(QMainWindow):
         v.addWidget(self.voice_hint)
         self.banner = ProblemBanner()
         v.addWidget(self.banner)
+        self.teams_status = QLabel("", visible=False)
+        self.teams_status.setStyleSheet("color:#1F4E79;font-weight:bold;padding:4px;")
+        v.addWidget(self.teams_status)
 
         split = QSplitter(Qt.Horizontal)
         self.live_view = QTextBrowser()
@@ -395,6 +399,9 @@ class MainWindow(QMainWindow):
         self.conversation.tick()
         self.recordings.tick()
         self.banner.show_problem(self.session.problem if self.session else "")
+        status = self.session.audio_status if self.session else ""
+        self.teams_status.setText(status)
+        self.teams_status.setVisible(bool(status))
         if self.session and self.session.capture:
             self.level.setValue(min(100, int(self.session.level * 400)))
             s = int(time.monotonic() - self.t_start)
