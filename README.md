@@ -26,6 +26,9 @@ with errors, useful if something goes wrong.)
 **Live meeting tab**
 - Choose the source:
   - *Physical meeting (microphone)* for a meeting room.
+  - *Microsoft Teams only (follows the Teams mute button)* for calls in the Teams desktop app. Your microphone is
+    recorded only while you are unmuted in Teams, and computer sound only while Teams is playing. The line under the
+    buttons shows what the app hears. Keep the meeting window open (it may be covered, not minimised).
   - *Teams / Zoom (computer audio + my microphone)* captures the other participants from
     the PC's audio and you from the microphone. Use a headset so the microphone does not
     pick up the speakers a second time.
@@ -116,6 +119,11 @@ version is restored. See [RELEASING.md](RELEASING.md) for how new versions are p
 
 ## Limits
 
+- *Microsoft Teams only* reads the name of the mute button in the Teams window, because Microsoft removed the interface
+  for other programs in 2026. A change in Teams can break this; the app then keeps your microphone off and shows a
+  warning. Set Teams to English: Arabic button names are supported but untested. Teams in a browser does not work.
+- While you are unmuted, other voices near your microphone are still heard. If a video plays at the same moment as
+  someone speaks in Teams, both are recorded.
 - Accuracy on Gulf dialect is good for clear speech and weaker for fast, overlapping or
   very colloquial speech. Translation is sentence-by-sentence machine translation.
 - Speaker separation works per sentence. Two people talking at once become one line.

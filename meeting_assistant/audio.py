@@ -3,6 +3,8 @@
 * Physical meeting: microphone only.
 * Teams / Zoom: "system" captures what the other participants say (whatever plays on
   your speakers/headset), "both" also adds your own microphone.
+* Teams only: "teams" records the device Teams plays on, only while Teams is playing, and your
+  microphone only while it is on in Teams (see teams.py).
 
 Everything is converted to 16 kHz mono float32, which the speech models expect.
 """
@@ -16,6 +18,8 @@ import threading
 import time
 
 import numpy as np
+
+from . import teams
 
 log = logging.getLogger(__name__)
 
@@ -191,11 +195,15 @@ def list_devices() -> dict[str, list[str]]:
 
 class _SourceThread(threading.Thread):
     def __init__(self, name: str, open_recorder, out: collections.deque, lock: threading.Lock,
-                 stop: threading.Event, on_error):
+                 stop: threading.Event, on_error, allowed=None, moved=lambda: False):
+        """``allowed(time)``: may the sound of that moment be kept? It is asked DELAY_S later and
+        silence takes the place of the rest. ``moved()``: another device must be opened."""
         super().__init__(daemon=True, name=f"capture-{name}")
         self.open_recorder = open_recorder
         self.out, self.lock, self.stop_evt, self.on_error = out, lock, stop, on_error
         self.label = name
+        self.allowed, self.moved = allowed, moved
+        self.blocked = False    # the last block was replaced by silence
         self.problem = ""       # shown to the user while it lasts
 
     def run(self):
@@ -204,20 +212,24 @@ class _SourceThread(threading.Thread):
             ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
         frames = int(CAPTURE_SR * BLOCK_S)
         last_error = ""
+        held: collections.deque = collections.deque()       # (time, block) waiting for a decision
         while not self.stop_evt.is_set():   # a Bluetooth headset can drop out and come back
             try:
                 recorder, notice = self.open_recorder()
                 rs = Resampler48to16()
                 with recorder as rec:
-                    while not self.stop_evt.is_set():
+                    while not self.stop_evt.is_set() and not self.moved():
                         data = rec.record(numframes=frames)
                         if self.problem != notice or last_error:
                             self.problem, last_error = notice, ""
                             log.info("capture %s running%s", self.label, f": {notice}" if notice else "")
                         mono = data.mean(axis=1) if data.ndim == 2 else data
-                        y = rs(mono)
-                        with self.lock:
-                            self.out.append(y)
+                        held.append((time.monotonic() - BLOCK_S, rs(mono)))
+                        while held and (not self.allowed or held[0][0] <= time.monotonic() - teams.DELAY_S):
+                            at, y = held.popleft()
+                            self.blocked = bool(self.allowed) and not self.allowed(at)
+                            with self.lock:
+                                self.out.append(np.zeros_like(y) if self.blocked else y)
             except Exception as e:
                 if self.stop_evt.is_set():
                     break
@@ -232,8 +244,11 @@ class _SourceThread(threading.Thread):
 class AudioCapture:
     """Produces 16 kHz mono chunks on ``self.chunks`` (queue of np.float32 arrays)."""
 
-    def __init__(self, source: str = "both", mic_name: str = "", speaker_name: str = "", on_error=None):
+    def __init__(self, source: str = "both", mic_name: str = "", speaker_name: str = "", on_error=None,
+                 watcher: teams.TeamsWatcher | None = None):
         self.source = source
+        self.teams = (watcher or teams.TeamsWatcher()) if source == "teams" else None
+        self._opened = {"mic": "", "system": ""}    # Teams devices in use
         self.mic_name, self.speaker_name = mic_name, speaker_name
         self.on_error = on_error or (lambda msg: log.error(msg))
         self.chunks: queue.Queue[np.ndarray] = queue.Queue()
@@ -249,12 +264,26 @@ class AudioCapture:
     def problem(self) -> str:
         """What is wrong with the sound right now, in words for the user. Empty when all is well."""
         out = [t.problem for t in self._sources if t.problem]
+        if self.teams and self.teams.problem:
+            out.insert(0, self.teams.problem)
         if self._mic_silent and not any(t.problem for t in self._sources if t.label == "Microphone"):
             out.append("The microphone is silent. Check that it is not muted, or choose another one in Settings.")
         return "\n".join(out)
 
+    @property
+    def status(self) -> str:
+        """What is being recorded, when that depends on Teams."""
+        return self.teams.status if self.teams else ""
+
+    def _teams_device(self, kind: str, devices: list):
+        """The device Teams uses, or None to use the one from Settings."""
+        self._opened[kind] = wanted = getattr(self.teams, "mic_id" if kind == "mic" else "speaker_id", "")
+        return next((d for d in devices if d.id == wanted), None) if wanted else None
+
     def _mic_recorder(self):
         import soundcard as sc
+        if self.teams and (mic := self._teams_device("mic", sc.all_microphones())):
+            return mic.recorder(samplerate=CAPTURE_SR, channels=1, blocksize=1024), ""
         mic, missing = _find_device(self.mic_name, sc.all_microphones() if self.mic_name else [],
                                     sc.default_microphone)
         notice = f"“{missing}” is not connected. Using “{mic.name}” as the microphone instead." if missing else ""
@@ -262,8 +291,10 @@ class AudioCapture:
 
     def _loopback_recorder(self):
         import soundcard as sc
-        spk, missing = _find_device(self.speaker_name, sc.all_speakers() if self.speaker_name else [],
-                                    sc.default_speaker)
+        spk, missing = self._teams_device("system", sc.all_speakers()) if self.teams else None, ""
+        if spk is None:
+            spk, missing = _find_device(self.speaker_name, sc.all_speakers() if self.speaker_name else [],
+                                        sc.default_speaker)
         # by id: a headset's microphone can have the same name as its speaker
         loop = sc.get_microphone(id=spk.id, include_loopback=True)
         notice = f"“{missing}” is not connected. Recording the sound of “{spk.name}” instead." if missing else ""
@@ -272,14 +303,21 @@ class AudioCapture:
     def start(self) -> None:
         self._stop.clear()
         self._sources = []
-        if self.source in ("mic", "both"):
+        mic_rules, sound_rules = {}, {}
+        if self.teams:
+            self.teams.start()
+            mic_rules = {"allowed": self.teams.hears_mic,
+                         "moved": lambda: self.teams.mic_id != self._opened["mic"]}
+            sound_rules = {"allowed": self.teams.hears_sound,
+                           "moved": lambda: self.teams.speaker_id != self._opened["system"]}
+        if self.source in ("mic", "both", "teams"):
             self._buffers["mic"] = collections.deque()
             self._sources.append(_SourceThread("Microphone", self._mic_recorder, self._buffers["mic"],
-                                               self._lock, self._stop, self.on_error))
-        if self.source in ("system", "both"):
+                                               self._lock, self._stop, self.on_error, **mic_rules))
+        if self.source in ("system", "both", "teams"):
             self._buffers["system"] = collections.deque()
             self._sources.append(_SourceThread("System audio", self._loopback_recorder, self._buffers["system"],
-                                               self._lock, self._stop, self.on_error))
+                                               self._lock, self._stop, self.on_error, **sound_rules))
         mixer = threading.Thread(target=self._mix_loop, daemon=True, name="audio-mixer")
         self._threads = [*self._sources, mixer]
         for t in self._threads:
@@ -290,6 +328,8 @@ class AudioCapture:
         for t in self._threads:
             t.join(timeout=2)
         self._threads.clear()
+        if self.teams:
+            self.teams.stop()
 
     @staticmethod
     def _take(buf: collections.deque, n: int) -> np.ndarray:
@@ -332,7 +372,8 @@ class AudioCapture:
                             while self._size(buf) > n * 2:
                                 buf.popleft()
                         blocks.append(self._take(buf, n))
-                        if name == "mic" and on_clock and np.max(np.abs(blocks[-1])) > SILENT_PEAK:
+                        if name == "mic" and on_clock and (np.max(np.abs(blocks[-1])) > SILENT_PEAK
+                                                           or self._sources[0].blocked):
                             mic_heard = time.monotonic()
             self._mic_silent = clock == "mic" and time.monotonic() - mic_heard > SILENT_S
             if not ready:
