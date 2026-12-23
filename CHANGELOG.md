@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0] - 2026-12-23
+
+### Microsoft Teams only
+- New choice in the list on the Live tab: **Microsoft Teams only (follows the Teams mute button)**. The app remembers it.
+- When you mute yourself in Teams, the app stops listening to your microphone. When you unmute, it listens again. Voices
+  in your room are no longer written down while you are muted.
+- Computer sound is recorded only while Teams itself is playing, so a video or music on its own is left out.
+- The app uses the microphone and headset that Teams uses, also when you change them during the call.
+- When the speaker is muted in Windows, the others are not recorded either.
+- A line on the Live tab always shows whether the app hears you. If it cannot see the mute button, it keeps your
+  microphone off and says so.
+- Works with the Teams desktop app set to English (Arabic is untested). Do not minimise the meeting window; other windows may cover it.
+
 ## [0.5.0] - 2026-12-22
 
 ### My voice

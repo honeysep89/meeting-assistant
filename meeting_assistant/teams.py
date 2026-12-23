@@ -193,7 +193,7 @@ class TeamsWatcher:
             return "Waiting for a Microsoft Teams meeting. Nothing is recorded until you join one in the Teams app."
         if self.mic_muted is None:
             return ("The app cannot see the mute button of Teams, so your microphone is not recorded. "
-                    "Open the Teams meeting window.")
+                    "Open the Teams meeting window and do not minimise it. Other windows may cover it.")
         return ""
 
     @property
