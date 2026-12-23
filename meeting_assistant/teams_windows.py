@@ -222,7 +222,9 @@ class ButtonReader:
         def each(hwnd, _):
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), byref(pid))
-            if pid.value in pids and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            # a minimised window can go on showing the old state of its button
+            if pid.value in pids and user32.IsWindowVisible(wintypes.HWND(hwnd)) and \
+                    not user32.IsIconic(wintypes.HWND(hwnd)):
                 found.append(hwnd)
             return True
         user32.EnumWindows(each, 0)
