@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from meeting_assistant.audio import TARGET_SR, AudioCapture
+from meeting_assistant.audio import TARGET_SR, AudioCapture, list_devices
 from meeting_assistant.teams import is_mic_button
 
 HERE = Path(__file__).resolve().parent
@@ -69,6 +69,7 @@ def main():
     shutil.copy(base / "python.exe", fake_exe)
     edge = next(str(p) for v in ("ProgramFiles(x86)", "ProgramFiles")
                 if (p := Path(os.environ[v]) / "Microsoft/Edge/Application/msedge.exe").exists())
+    print(list_devices())      # like the app, which loads soundcard on its main thread
     cap = AudioCapture("teams")
     cap.start()
     time.sleep(2)

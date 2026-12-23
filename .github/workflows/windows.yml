@@ -17,6 +17,15 @@ jobs:
         with:
           python-version: "3.12"
       - uses: LABSN/sound-ci-helpers@v1     # a virtual sound card
+      - name: Let programs use the microphone
+        run: |
+          foreach ($root in "HKLM:", "HKCU:") {
+            $k = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            foreach ($p in $k, "$k\NonPackaged") {
+              New-Item -Path $p -Force | Out-Null
+              Set-ItemProperty -Path $p -Name Value -Value Allow
+            }
+          }
       - run: pip install numpy soundcard comtypes pytest
       - run: python -m pytest -q tests/test_teams.py tests/test_audio.py
       - run: python -m tests.windows.check_teams
