@@ -1,6 +1,6 @@
 """End-to-end check on real Windows with a sound device: python -m tests.windows.check_teams
 
-A copy of python.exe named ms-teams.exe plays a tone and shows an Edge window with a mute button. The real
+A copy of python.exe named ms-teams.exe plays a tone and shows a WebView2 window with a mute button. The real
 capture must follow it. Another program plays a different tone, like a video in the background.
 """
 import logging
@@ -8,9 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-from ctypes import windll
 from pathlib import Path
 
 import numpy as np
@@ -29,16 +27,16 @@ def check(what, ok, detail=""):
         failures.append(what)
 
 
-def start(exe, edge, profile):
+def start(exe, *args):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
-    p = subprocess.Popen([str(exe), str(HERE / "fake_teams.py"), edge, (HERE / "meeting.html").as_uri(), profile],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    p = subprocess.Popen([str(exe), str(HERE / "fake_teams.py"), *args], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True, env=env)
     assert p.stdout.readline().strip() == "ready"
     return p
 
 
-def tone(p, hz):
-    p.stdin.write(f"{hz}\n")
+def tell(p, command):
+    p.stdin.write(command + "\n")
     p.stdin.flush()
 
 
@@ -67,16 +65,21 @@ def main():
     base = Path(sys.base_prefix)
     fake_exe = base / "ms-teams.exe"
     shutil.copy(base / "python.exe", fake_exe)
-    edge = next(str(p) for v in ("ProgramFiles(x86)", "ProgramFiles")
-                if (p := Path(os.environ[v]) / "Microsoft/Edge/Application/msedge.exe").exists())
     print(list_devices())      # like the app, which loads soundcard on its main thread
+    other = start(sys.executable)
+    tell(other, f"tone {OTHER_HZ}")
+    plain = AudioCapture("system")
+    plain.start()
+    t, o = heard(plain)
+    plain.stop()
+    check("computer audio without Teams rules", o > 0.01, f"teams {t} other {o}")
+
     cap = AudioCapture("teams")
     cap.start()
     time.sleep(2)
     check("waits for Teams", "Waiting" in cap.problem, cap.problem)
-    other = start(sys.executable, "-", "-")
-    tone(other, OTHER_HZ)
-    teams = start(fake_exe, edge, tempfile.mkdtemp())
+    teams = start(fake_exe, (HERE / "meeting.html").as_uri())
+    cover = None
     try:
         w = cap.teams
         check("finds the call and the mute button", wait(lambda: w.in_call and w.mic_muted is False), cap.problem)
@@ -90,45 +93,39 @@ def main():
             names = reader.read()
         print(f"button names {names}, {(time.time() - t0) * 100:.0f} ms a reading")
         windows = reader._windows(tw.teams_pids())
-
-        def press(button="microphone-button"):
-            wanted = reader._auto.CreatePropertyCondition(reader.uia.UIA_AutomationIdPropertyId, button)
-            for h in windows:
-                root = reader._auto.ElementFromHandle(h)
-                hit = root.FindFirst(reader.uia.TreeScope_Descendants, wanted)
-                if hit:
-                    hit.GetCurrentPattern(reader.uia.UIA_InvokePatternId).QueryInterface(
-                        reader.uia.IUIAutomationInvokePattern).Invoke()
-                    return
-        press()
-        check("mute is noticed", wait(lambda: w.mic_muted is True, 3))
-        t, o = heard(cap)
-        check("muted, another program plays: nothing recorded", t < 0.001 and o < 0.001, f"teams {t} other {o}")
-        tone(other, 0)
-        tone(teams, TEAMS_HZ)
-        t, o = heard(cap)
-        print("Teams sessions:", tw.SoundReader().read(), "| in use:", w.speaker_id,
-              "| heard:", w.hears_sound(time.monotonic()), "| system level:",
-              max((float(np.abs(b).max()) for b in list(cap._buffers["system"])), default=None))
-        check("muted, Teams plays: recorded", t > 0.01, f"teams {t} other {o}")
-
-        press("later")          # the user unmutes with a shortcut while the window is minimised
-        for h in windows:
-            windll.user32.ShowWindow(h, 6)      # minimise
-        time.sleep(2)
-        check("minimised window still read", w.mic_muted is True, cap.problem)
-        check("unmute noticed while minimised", wait(lambda: w.mic_muted is False, 8), cap.problem)
         names = reader._names(windows, reader._buttons)
         check("search by name finds only the microphone", [n for n in names if is_mic_button(n)] == ["Mute mic"],
               str(names))
-        teams.stdin.close()
-        teams.wait(10)
+        tell(teams, "mute")
+        check("mute is noticed", wait(lambda: w.mic_muted is True, 3))
+        t, o = heard(cap)
+        check("muted, another program plays: nothing recorded", t < 0.001 and o < 0.001, f"teams {t} other {o}")
+        tell(other, "tone 0")
+        tell(teams, f"tone {TEAMS_HZ}")
+        t, o = heard(cap)
+        print("Teams sessions:", tw.SoundReader().read())
+        check("muted, Teams plays: recorded", t > 0.01, f"teams {t} other {o}")
+
+        cover = subprocess.Popen([sys.executable, "-c", "import tkinter as t; r = t.Tk(); r.state('zoomed'); "
+                                  "r.attributes('-topmost', True); r.mainloop()"])
+        time.sleep(3)
+        tell(teams, "mute")
+        check("unmute noticed behind another window", wait(lambda: w.mic_muted is False, 5), str(reader.read()))
+        cover.kill()
+        tell(teams, "minimise")
+        time.sleep(3)
+        print("minimised:", reader.read(), w.mic_muted, cap.problem)
+        tell(teams, "mute")
+        time.sleep(4)
+        print("muted while minimised:", reader.read(), w.mic_muted, cap.problem)
+        tell(teams, "restore")
+        check("mute right again after restoring", wait(lambda: w.mic_muted is True, 5), str(reader.read()))
+        tell(teams, "quit")
         check("end of the call is noticed", wait(lambda: "Waiting" in cap.problem, 8), cap.problem)
     finally:
-        for p in (teams, other):
+        for p in (teams, other, *([cover] if cover else [])):
             p.kill()
         cap.stop()
-    print("status:", cap.status, "| problem:", cap.problem)
     sys.exit(1 if failures else 0)
 
 

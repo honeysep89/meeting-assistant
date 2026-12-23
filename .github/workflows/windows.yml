@@ -26,6 +26,6 @@ jobs:
               Set-ItemProperty -Path $p -Name Value -Value Allow
             }
           }
-      - run: pip install numpy soundcard comtypes pytest
+      - run: pip install numpy soundcard comtypes pytest pywebview
       - run: python -m pytest -q tests/test_teams.py tests/test_audio.py
       - run: python -m tests.windows.check_teams

@@ -1,17 +1,15 @@
-"""Stands in for Teams: the check runs it as ms-teams.exe. Reads commands from standard input."""
-import subprocess
+"""Stands in for Teams: the check runs it as ms-teams.exe, with its meeting in WebView2 like the real one.
+Reads commands from standard input: "tone 440", "mute" (as with a shortcut), "minimise", "restore", "quit"."""
+import os
 import sys
 import threading
-import time
 
 import numpy as np
 import soundcard as sc
 
 SR = 48000
 hz = 0.0
-edge, page, profile = sys.argv[1:4]
-window = subprocess.Popen([edge, f"--app={page}", f"--user-data-dir={profile}", "--no-first-run",
-                           "--no-default-browser-check", "--window-size=700,500"]) if edge != "-" else None
+page = sys.argv[1] if len(sys.argv) > 1 else ""
 
 
 def play():
@@ -29,12 +27,29 @@ def listen():
             r.record(numframes=4800)
 
 
+def commands(window=None):
+    global hz
+    print("ready", flush=True)
+    for line in sys.stdin:
+        name, _, value = line.strip().partition(" ")
+        if name == "tone":
+            hz = float(value)
+        elif name == "mute":
+            window.evaluate_js("document.getElementById('microphone-button').click()")
+        elif name == "minimise":
+            window.minimize()
+        elif name == "restore":
+            window.restore()
+        else:
+            break
+    os._exit(0)
+
+
 threading.Thread(target=play, daemon=True).start()
-if window:
+if page:
+    import webview
     threading.Thread(target=listen, daemon=True).start()
-print("ready", flush=True)
-for line in sys.stdin:
-    hz = float(line)
-if window:
-    subprocess.run(["taskkill", "/T", "/F", "/PID", str(window.pid)], capture_output=True)
-time.sleep(0.2)
+    w = webview.create_window("Meeting", page, width=700, height=500)
+    webview.start(commands, w)
+else:
+    commands()
