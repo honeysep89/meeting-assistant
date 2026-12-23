@@ -91,10 +91,11 @@ def main():
         print(f"button names {names}, {(time.time() - t0) * 100:.0f} ms a reading")
         windows = reader._windows(tw.teams_pids())
 
-        def press():
+        def press(button="microphone-button"):
+            wanted = reader._auto.CreatePropertyCondition(reader.uia.UIA_AutomationIdPropertyId, button)
             for h in windows:
                 root = reader._auto.ElementFromHandle(h)
-                hit = root.FindFirst(reader.uia.TreeScope_Descendants, reader._by_id)
+                hit = root.FindFirst(reader.uia.TreeScope_Descendants, wanted)
                 if hit:
                     hit.GetCurrentPattern(reader.uia.UIA_InvokePatternId).QueryInterface(
                         reader.uia.IUIAutomationInvokePattern).Invoke()
@@ -106,14 +107,17 @@ def main():
         tone(other, 0)
         tone(teams, TEAMS_HZ)
         t, o = heard(cap)
+        print("Teams sessions:", tw.SoundReader().read(), "| in use:", w.speaker_id,
+              "| heard:", w.hears_sound(time.monotonic()), "| system level:",
+              max((float(np.abs(b).max()) for b in list(cap._buffers["system"])), default=None))
         check("muted, Teams plays: recorded", t > 0.01, f"teams {t} other {o}")
 
+        press("later")          # the user unmutes with a shortcut while the window is minimised
         for h in windows:
             windll.user32.ShowWindow(h, 6)      # minimise
-        time.sleep(4)
+        time.sleep(2)
         check("minimised window still read", w.mic_muted is True, cap.problem)
-        press()
-        check("unmute noticed while minimised", wait(lambda: w.mic_muted is False, 3), cap.problem)
+        check("unmute noticed while minimised", wait(lambda: w.mic_muted is False, 8), cap.problem)
         names = reader._names(windows, reader._buttons)
         check("search by name finds only the microphone", [n for n in names if is_mic_button(n)] == ["Mute mic"],
               str(names))
